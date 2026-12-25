@@ -60,7 +60,8 @@ def match_task(text: str) -> str | None:
     text = (text or "").strip()
     if text in VALID_TASKS:
         return text
-    return next((t for t in VALID_TASKS if t in text), None)
+    # VALID_TASKS is a set, so choose by position in the text, not iteration order.
+    return min((t for t in VALID_TASKS if t in text), key=text.index, default=None)
 
 
 def _normalize_task(text: str) -> str:
@@ -91,21 +92,27 @@ def _fields_from_json(raw: str) -> dict:
     return fields
 
 
-def _call_gemini(parts: list) -> str:
+# Typed reports go to the fast model. Voice notes go to the larger one: much
+# slower, but the lite models missed details in Hebrew speech.
+TEXT_MODEL = "gemini-3.1-flash-lite"
+AUDIO_MODEL = "gemini-3.6-flash"
+
+
+def _call_gemini(parts: list, model_name: str) -> str:
     if not is_available():
         raise RuntimeError("GEMINI_API_KEY not configured — check is_available() before calling")
     _genai.configure(api_key=os.environ["GEMINI_API_KEY"])
-    model = _genai.GenerativeModel("gemini-3.6-flash")
+    model = _genai.GenerativeModel(model_name)
     return model.generate_content(parts).text
 
 
 def extract_fields_from_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> dict:
     """Synchronous/blocking — async callers (e.g. the Telegram bot) should run
     this via asyncio.to_thread rather than await it directly."""
-    raw = _call_gemini([{"mime_type": mime_type, "data": audio_bytes}, EXTRACTION_PROMPT])
+    raw = _call_gemini([{"mime_type": mime_type, "data": audio_bytes}, EXTRACTION_PROMPT], AUDIO_MODEL)
     return _fields_from_json(raw)
 
 
 def extract_fields_from_text(text: str) -> dict:
-    raw = _call_gemini([f"{EXTRACTION_PROMPT}\n\nההודעה שהתקבלה:\n{text}"])
+    raw = _call_gemini([f"{EXTRACTION_PROMPT}\n\nההודעה שהתקבלה:\n{text}"], TEXT_MODEL)
     return _fields_from_json(raw)
