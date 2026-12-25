@@ -1,193 +1,132 @@
 # Gadash Bot — Field-Crop Work Management
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-gadash--bot.fly.dev-2563eb?style=for-the-badge&logo=fly.io&logoColor=white)](https://gadash-bot.fly.dev/)
-[![Python](https://img.shields.io/badge/Python-3.11+-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
-[![Flask](https://img.shields.io/badge/Flask-3.x-000000?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com)
-[![License](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](LICENSE)
+[![Tests](https://github.com/amitginz/gadash_bot/actions/workflows/tests.yml/badge.svg)](https://github.com/amitginz/gadash_bot/actions/workflows/tests.yml)
+[![Python](https://img.shields.io/badge/Python-3.10+-3776ab?logo=python&logoColor=white)](https://python.org)
+[![Flask](https://img.shields.io/badge/Flask-2.3-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org)
 
-> **This README describes the earlier version (Google Sheets, single tenant).** The current version, with a multi-tenant Postgres backend and a WhatsApp channel, is on the [`feature/postgres-multitenant`](https://github.com/amitginz/gadash_bot/tree/feature/postgres-multitenant) branch.
+A **multi-tenant** system for agricultural contractors to manage field work (Hebrew: *gadash*, field crops). Field workers report jobs through Telegram, **WhatsApp** (a typed message or a voice note, parsed by Gemini), or the website. Managers browse, filter and export entries and get reports, including profitability and client billing. The UI and bots are in Hebrew.
 
-A system for an agricultural contractor to manage field work (Hebrew: *gadash*, field crops). Field workers enter jobs through a Hebrew **Telegram bot**; managers view, edit and export all the data from a **web dashboard**. Everything syncs automatically to **Google Sheets**. The UI and bot are in Hebrew.
+## Status
 
----
+A working prototype, tested end to end against a real Meta WhatsApp test number: worker registration, reporting by text and by voice, corrections, and saving. It ran on a local machine behind an ngrok tunnel. **There are no real users yet, and this code is not deployed.**
 
-## Submission details
-
-**Course:** Advanced Topics in Software Development, Semester B, 2026
-
-**Project name:** Gadash work management system — website and Telegram bot
-
-**Authors:** Amit Ginzberg, Hadar Keller
-
-**Git repository:** https://github.com/amitginz/gadash_bot
-
-**Final document (full project report):** `gadash_report.docx` (attached to the submission)
-
----
-
-## Live demo
-
-**[gadash-bot.fly.dev](https://gadash-bot.fly.dev/)**
+The live site, [gadash-bot.fly.dev](https://gadash-bot.fly.dev/), runs the earlier version of the project (tag `v1-sheets`): Google Sheets backend, single tenant, no WhatsApp.
 
 ---
 
 ## Architecture
 
 ```
-┌─────────────────────┐     HTTP/JSON      ┌──────────────────────┐
-│   Web Browser       │ ◄────────────────► │   Flask App          │
-│   HTML5 / Jinja2    │                    │   app.py             │
-│   Bootstrap 5 RTL   │                    │                      │
-└─────────────────────┘                    │   gadash/ package    │
-                                           │   ├── models.py      │
-┌─────────────────────┐     async calls    │   ├── sheets.py      │
-│   Telegram App      │ ◄────────────────► │   ├── service.py     │
-│   ConversationBot   │                    │   ├── bot.py         │
-│   16 states         │                    │   ├── audit.py       │
-└─────────────────────┘                    │   └── workers.py     │
-                                           └──────────┬───────────┘
-                                                      │ gspread API
-                                           ┌──────────▼───────────┐
-                                           │   Google Sheets       │
-                                           │   "Gadash Data"       │
-                                           │   6 worksheets        │
-                                           └──────────────────────┘
+  Web (manager / worker)      Telegram bot        WhatsApp (Meta Cloud API)
+            │                       │                         │ HMAC-signed webhook
+            └───────────────────────┼─────────────────────────┘
+                                    ▼
+                         Flask app  (app.py + gadash/)
+             auth · CSRF · routes · bot.py · whatsapp.py · ai_extract.py
+                                    │
+                  gadash/db.py — every query scoped by tenant_id
+                                    │
+                  PostgreSQL  (Alembic migrations)        Gemini (extraction)
 ```
+
+**Data model:** `tenants`, `managers`, `workers`, `work_entries`, `fields` (polygons and pins), `rates`, `audit_log`, `whatsapp_sessions`, `whatsapp_processed_messages`. Every table except `tenants` carries a `tenant_id`. `subscribers` is left over from the earlier version and unused.
+
+---
+
+## Key design decisions
+
+- **Tenant isolation.** Every function in `gadash/db.py` takes an explicit `tenant_id`. The one deliberate exception: `telegram_id` and `whatsapp_number` are globally unique, so a single bot and a single WhatsApp number can serve every tenant and identify the tenant from the sender.
+- **Real row ids.** The earlier version identified a row by its position in the sheet, which is unsafe under concurrent edits. Here the id is a Postgres primary key.
+- **WhatsApp without a guided form.** The worker sends one message, text or voice, and Gemini extracts the fields. After a summary with icons, the worker confirms (`כן`, `אישור`, 👍), corrects a single field (`שנה שעות ל-5`, "change hours to 5"), or cancels. Deletion (`מחק אחרון`, "delete last") only ever offers the **worker's own** most recent entry and asks first.
+- **Rule-based corrections, not another model call.** Parsing "change X to Y" is deterministic: no quota spent, no risk of the model rewriting other fields, validated values (hours must be a finite number above 0, the task must be one of the known types, dates are checked), and every correction re-shows the full summary.
+- **Webhook security.** Every POST from Meta is checked against `X-Hub-Signature-256` (HMAC-SHA256, constant-time comparison). Without `WHATSAPP_APP_SECRET` every request is rejected (fail closed).
+- **Idempotency.** Meta delivers webhooks at least once, and sometimes several times. Message ids are recorded in Postgres with `INSERT … ON CONFLICT DO NOTHING`, so two simultaneous deliveries cannot both decide they were first.
+- **Durable conversation state.** Open conversations live in a table and expire after 30 minutes, so a stray "yes" a day later cannot save a forgotten report. A worker removed from the system is blocked immediately.
+- **Ownership of entries.** Deleting and listing entries in the bots is limited to the worker's own rows, and the ownership check is part of the `DELETE` statement itself, not just the calling code.
 
 ---
 
 ## Features
 
-### Telegram bot
-- Guided conversation in Hebrew with 16 conversation states (`ConversationHandler`)
-- Job entry in 12 steps: client, date, task type, field, crop, amount, hours, tool, operator, notes
-- A photo can be attached as a note
-- `/undo` removes the last entry
-- Search by client name
-- Automatic broadcasts: a daily summary at 08:00, a reminder at 18:00, and a weekly report on Mondays
+### WhatsApp
+- Registration with company code, worker name and password; the number is then linked to the worker
+- Reporting by free text or voice note; 13 task types: plowing (חריש), spraying (ריסוס), harvest (קציר), disking (דיסוק), fertilizing (דישון), irrigation (השקיה), planting (שתילה), weeding (עישוב), grape harvest (בציר), olive harvest (מסיק), pruning (גיזום), pest control (הדברה), other (אחר)
+- Summary before saving, single-field correction, natural-language confirm and cancel, and delete-last
+
+### Telegram
+- Guided conversation in Hebrew, voice notes, and a photo as a note
+- Last five entries, search by client, and an edit picker, all limited to the worker's own entries
+- `/undo` for the worker's own last entry, with confirmation
 
 ### Manager dashboard
-- Entries table with global search, filtering and inline editing
-- Quick-Add modal for adding an entry without a page reload
-- Bulk delete and duplicate entries
-- Excel / CSV export
-- Excel import with automatic deduplication
-- Monthly report with 3 charts (Chart.js)
-- Hours report by field / crop
-- Client report
-- Field map (Leaflet.js, with GPS coordinates from Google Sheets)
-- AI summary (Gemini 2.5 Flash), with a Hebrew template as the fallback
+- Entries table with search, filtering, inline editing, quick add, duplicate, and bulk delete
+- Excel / CSV import and export, and a read API (`/api/docs`)
+- Reports: monthly with charts, by field and crop, per client, a **client billing summary**, and **profitability** (revenue and cost rates per task type)
+- Field map (Leaflet) with polygons and pins
+- Monthly summary written by Gemini, an audit log, and worker management
 
 ### Worker portal (`/worker`)
-- Quick entry form
-- Personal history only
+A quick entry form, personal history, undo of the last entry, and password change.
 
-### Security and operations
-- CSRF protection on every form and AJAX request
-- Rate limiting: 5 requests per minute
-- Session timeout: 8 hours
-- Manager and worker passwords hashed with Werkzeug PBKDF2-SHA256
-- Audit log, written both to a file and to the AuditLog sheet
-- In-memory cache with a 5-minute TTL, guarded by a `threading.Lock`
+### Security
+Per-tenant manager and worker accounts with hashed passwords (Werkzeug), CSRF protection, login rate limiting, an 8-hour session timeout, and an audit log.
 
 ---
 
-## File layout
+## Real problems found along the way
 
-```
-gadash_bot/
-├── app.py                  # Flask app — routes, auth, CSRF, rate limiting
-├── gadash/
-│   ├── models.py           # WorkEntry dataclass, COLUMNS, VALID_TASKS
-│   ├── sheets.py           # Google Sheets I/O + in-memory cache
-│   ├── service.py          # create_entry() — writes + audit
-│   ├── bot.py              # Telegram ConversationHandler (16 states)
-│   ├── audit.py            # Dual audit log (file + Sheets)
-│   ├── workers.py          # Worker CRUD + password hashing
-│   └── subscribers.py      # Telegram broadcast subscriber list
-├── templates/              # Jinja2 HTML templates
-├── static/                 # CSS, JS, Chart.js
-├── tests/
-│   └── test_app.py         # Flask test client tests
-├── requirements.txt
-├── Dockerfile
-├── fly.toml
-└── Procfile
-```
+These were not caught by the first automated tests. Some surfaced running against real Meta and Gemini, others in code review:
 
----
-
-## Google Sheets structure
-
-| Worksheet | Contents |
-|---|---|
-| `Sheet1` | Main work data (11 Hebrew-named columns) |
-| `Settings` | Manager and worker passwords (key-value) |
-| `Workers` | Worker registry + password hash + telegram_id |
-| `FieldCoords` | GPS coordinates by field name |
-| `AuditLog` | Action log (ts, action, user, detail) |
-| `Subscribers` | chat_ids for the bot's broadcasts |
-
-`Sheet1` columns (client, date, task, field, crop, amount, hours, tool, operator, notes, entered by):
-```
-שם לקוח | תאריך | עבודה | שם חלקה | גידול | כמות | שעות | כלי | מפעיל | הערות | מזין
-```
+| Problem | Cause | Fix |
+|---|---|---|
+| The same message was saved several times | Meta redelivers webhooks, even duplicates inside a single request | Deduplication by message id, atomic in Postgres |
+| Every extraction failed | `gemini-2.5-flash` was retired for new API keys | Moved to `gemini-3.6-flash` |
+| "בצרתי" (I harvested grapes) was saved as "other" | Grape harvest and general harvest come from different Hebrew roots, so there was no match | Separate task types, plus logging of guesses that matched nothing |
+| A conversation vanished mid-confirmation | State lived in process memory | A conversations table in Postgres |
+| Telegram `/undo` deleted other workers' entries | It deleted the whole tenant's last row | Ownership-scoped delete with confirmation |
 
 ---
 
 ## Local setup
 
-### Prerequisites
-
-- Python 3.11+
-- A Telegram bot token (from [@BotFather](https://t.me/BotFather))
-- A Google Cloud service account with the Sheets and Drive APIs enabled
-- A Google Sheet named `Gadash Data`, shared with the service account
-
-### Running
+Requires Python 3.10+ and PostgreSQL.
 
 ```bash
 git clone https://github.com/amitginz/gadash_bot.git
 cd gadash_bot
-python -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+createdb gadash_dev
+cp .env.example .env        # then fill in the values
+flask --app app db upgrade
+flask --app app create-tenant "Demo Farm" demo1 "choose-a-password" --slug demo
+python app.py               # http://localhost:8080
 ```
 
-Create a `.env` file:
+Sign in as the manager with `demo1`. Add workers from the Workers page; workers sign in with the company code (`demo`).
 
-```env
-BOT_TOKEN=your_telegram_token
-GOOGLE_CREDS={"type":"service_account",...}
-SECRET_KEY=your_secret_key
-WEB_PASSWORD=choose_an_admin_password
-WORKER_PASSWORD=choose_a_worker_password
-GEMINI_API_KEY=optional_for_ai_summaries
-```
+### Tests
 
 ```bash
-python app.py
+pip install -r requirements-dev.txt
+createdb gadash_test
+DATABASE_URL=postgresql:///gadash_test pytest -q
 ```
 
-The dashboard is available at `http://localhost:8080`.
+Tests run against a real Postgres (no mocks), including in CI via a service container.
 
-### Running the tests
+### WhatsApp locally
 
-```bash
-pytest tests/ -v
-```
+1. In [Meta for Developers](https://developers.facebook.com): create an app with the WhatsApp use case and a test number.
+2. Run `ngrok http 8080`, set the webhook to `https://<ngrok>/webhook/whatsapp` with your `WHATSAPP_VERIFY_TOKEN`, and subscribe to the `messages` event.
+3. Fill in `.env`: `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`.
 
----
-
-## Deployment — Fly.io
-
-```bash
-flyctl launch
-flyctl secrets set BOT_TOKEN="..." GOOGLE_CREDS='{"type":"service_account",...}' SECRET_KEY="..."
-flyctl deploy
-```
-
-> Important: run gunicorn with `--workers 1`. The Telegram bot and the in-memory cache are not multi-process safe.
+Pitfalls we hit:
+- The WhatsApp Business Account may be subscribed only to Meta's internal test app and not to yours. Check with `GET /{WABA_ID}/subscribed_apps` and fix with a `POST` to the same path.
+- According to Meta, an unpublished app does not receive real webhooks, and publishing requires a privacy policy URL. There is one at `/privacy`.
+- The "Try it out" token expires after 24 hours; create a System User token in Business Settings.
+- The free Gemini quota was 20 requests per day.
 
 ---
 
@@ -195,21 +134,56 @@ flyctl deploy
 
 | Variable | Description |
 |---|---|
-| `BOT_TOKEN` | Telegram bot token |
-| `GOOGLE_CREDS` | Service account JSON (takes precedence over `credentials.json`) |
-| `SECRET_KEY` | Flask session secret |
-| `WEB_PASSWORD` | Initial manager password (overridden by the Settings sheet) |
-| `WORKER_PASSWORD` | Initial worker password |
+| `DATABASE_URL` | Postgres connection (default `postgresql:///gadash_dev`) |
+| `SECRET_KEY` | Flask session key |
+| `GEMINI_API_KEY` | Field extraction and the monthly summary |
+| `WHATSAPP_VERIFY_TOKEN` | Webhook verification token, of your choosing |
+| `WHATSAPP_APP_SECRET` | Webhook signature key; **required**, without it every POST is rejected |
+| `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` | Sending messages and downloading media |
+| `BOT_TOKEN` | Telegram bot (optional) |
 | `WEB_APP_URL` | Public URL; enables Telegram webhook mode |
-| `GEMINI_API_KEY` | Gemini key for the AI summaries |
-| `PORT` | HTTP port (default 8080) |
+| `GOOGLE_CREDS` | Only for the migration script from the earlier version |
+| `PORT` | Default 8080 |
+
+## Deployment
+
+The `Dockerfile` and `fly.toml` are set up for Fly.io. Things worth knowing:
+
+- gunicorn runs with `--workers 1` because the Telegram bot runs as a thread inside the process. WhatsApp state is already in Postgres, so it is not a constraint.
+- `auto_stop_machines = false`: Fly's idle detection only watches inbound HTTP, and it stopped the machine in the middle of a Gemini call.
+- On every deploy: run `flask db upgrade`, and set secrets for all the variables above.
+- Importing data from the earlier version: `python scripts/migrate_sheets_to_db.py --name … --username … --password … --slug …` (requires `GOOGLE_CREDS`)
+
+## Code layout
+
+```
+app.py                 Flask: routes, auth, CSRF, webhook, CLI (create-tenant)
+gadash/
+  db.py                data access, every function scoped by tenant_id
+  models_db.py         SQLAlchemy schema
+  auth.py, tenancy.py  authentication and tenant resolution
+  whatsapp.py          webhook, conversation, signature check, deduplication
+  bot.py               Telegram bot
+  ai_extract.py        field extraction from text and voice (Gemini)
+  service.py, models.py, workers.py
+  sheets.py            from the earlier version; used only by the migration script
+migrations/            Alembic
+scripts/               migrate_sheets_to_db.py
+templates/             Jinja2 + Bootstrap RTL
+tests/                 283 tests
+```
+
+## Known limitations
+
+- WhatsApp is limited to the test number and up to 5 recipients until Meta Business Verification is completed.
+- The earlier version's offline mode was not ported to Postgres.
+- The Telegram path was tested with mock Update objects, not against real Telegram, in this version.
+- There is no `LICENSE` file in the repository.
 
 ---
 
 ## Credits
 
-Built with the assistance of [Claude](https://claude.ai) (Anthropic).
+The project began as a coursework project for "Advanced Topics in Software Development" (Semester B, 2026), by **Amit Ginzberg** and **Hadar Keller**. The field map (polygons and pins) is Hadar's.
 
-## License
-
-MIT
+The multi-tenant Postgres version, the WhatsApp channel, and the work after them were done by Amit with the assistance of [Claude](https://claude.ai) (Anthropic).

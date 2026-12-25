@@ -14,15 +14,8 @@ from app import app, WorkEntry, COLUMNS, VALID_TASKS
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
-
-@pytest.fixture
-def client():
-    app.config["TESTING"] = True
-    with app.test_client() as c:
-        with c.session_transaction() as sess:
-            sess["logged_in"] = True
-            sess["_csrf"]     = "test-csrf-token"
-        yield c
+# `client` (logged in as a manager, tenant already resolved) and `mock_gsheet`
+# (that tenant's seedable state) come from conftest.py.
 
 CSRF_HEADER = {"X-CSRFToken": "test-csrf-token"}
 
@@ -259,20 +252,22 @@ class TestFlaskRoutes:
             res = anon.get("/worker")
             assert res.status_code == 302
 
-    def test_worker_index_200(self):
+    def test_worker_index_200(self, mock_gsheet):
         with app.test_client() as c:
             with c.session_transaction() as sess:
                 sess["worker_logged_in"] = True
                 sess["worker_name"]      = "עובד בדיקה"
+                sess["tenant_id"]        = mock_gsheet.tenant_id
                 sess["_csrf"]            = "test-csrf-token"
             res = c.get("/worker")
             assert res.status_code == 200
 
-    def test_worker_post_invalid_entry(self):
+    def test_worker_post_invalid_entry(self, mock_gsheet):
         with app.test_client() as c:
             with c.session_transaction() as sess:
                 sess["worker_logged_in"] = True
                 sess["worker_name"]      = "עובד בדיקה"
+                sess["tenant_id"]        = mock_gsheet.tenant_id
                 sess["_csrf"]            = "test-csrf-token"
             res = c.post("/worker",
                          data={"שם לקוח": "", "תאריך": "2025-01-01", "עבודה": "חריש"},
@@ -288,16 +283,15 @@ class TestFlaskRoutes:
         assert res.status_code == 200
         assert res.is_json
 
-    def test_api_fields_save_pin(self, client, monkeypatch):
-        saved = {}
-        monkeypatch.setattr("app.save_pin_to_sheet", lambda uid, name, color, lat, lng: saved.update(
-            uid=uid, name=name, color=color, lat=lat, lng=lng))
+    def test_api_fields_save_pin(self, client, mock_gsheet):
+        from gadash.db import load_pins
         res = client.post("/api/fields", json={
             "uid": "u1", "name": "חלקה א", "type": "pin", "lat": 32.1, "lng": 35.1,
         }, headers=CSRF_HEADER)
         assert res.status_code == 200
         assert res.get_json()["ok"] is True
-        assert saved == {"uid": "u1", "name": "חלקה א", "color": "", "lat": 32.1, "lng": 35.1}
+        pins = load_pins(mock_gsheet.tenant_id)
+        assert pins == [{"uid": "u1", "name": "חלקה א", "color": "", "lat": 32.1, "lng": 35.1}]
 
     def test_api_fields_save_polygon_returns_area(self, client):
         # Roughly a 1km x 1km square near the equator's latitude scale → ~1000 dunam.
@@ -314,30 +308,12 @@ class TestFlaskRoutes:
         res = client.post("/api/fields", json={"uid": "u3", "name": "x"}, headers=CSRF_HEADER)
         assert res.status_code == 400
 
-    def test_api_fields_delete_by_uid(self, client, monkeypatch):
-        deleted = []
-        monkeypatch.setattr("app.delete_polygon_from_sheet", lambda uid: deleted.append(("poly", uid)))
-        monkeypatch.setattr("app.delete_pin_from_sheet", lambda uid: deleted.append(("pin", uid)))
+    def test_api_fields_delete_by_uid(self, client, mock_gsheet):
+        from gadash.db import load_pins, save_pin
+        save_pin(mock_gsheet.tenant_id, "u1", "חלקה א", "", 32.1, 35.1)
         res = client.delete("/api/fields/u1", headers=CSRF_HEADER)
         assert res.status_code == 200
-        assert ("poly", "u1") in deleted and ("pin", "u1") in deleted
-
-    def test_api_fields_delete_legacy_uid_hits_field_coords(self, client, monkeypatch):
-        deleted = []
-        monkeypatch.setattr("app._delete_field_coord", lambda name: deleted.append(name))
-        res = client.delete("/api/fields/legacy:חלקה ישנה", headers=CSRF_HEADER)
-        assert res.status_code == 200
-        assert deleted == ["חלקה ישנה"]
-
-    def test_api_fields_migrates_legacy_coords(self, client, monkeypatch):
-        # A pin saved via the pre-Polygons/Pins-sheets "FieldCoords" mechanism
-        # must still show up on the map, tagged with a legacy: uid.
-        monkeypatch.setattr("app._load_field_coords", lambda: {"חלקה ישנה": {"lat": 32.0, "lng": 35.0}})
-        res = client.get("/api/fields")
-        data = res.get_json()
-        legacy = next(f for f in data if f["name"] == "חלקה ישנה")
-        assert legacy["uid"] == "legacy:חלקה ישנה"
-        assert legacy["lat"] == 32.0 and legacy["lng"] == 35.0
+        assert load_pins(mock_gsheet.tenant_id) == []
 
 
 # ── Sheet mutation routes (row_id addressing) ──────────────────────────────────
@@ -356,20 +332,23 @@ class TestSheetMutations:
             WorkEntry(client="לקוח א", date="2025-06-01", task="חריש", entered_by="Web").to_dict(),
             WorkEntry(client="לקוח ב", date="2025-06-02", task="קציר", entered_by="Web").to_dict(),
         ])
-        res = client.post("/edit/1", data={
+        df = mock_gsheet["df"]
+        id_a = int(df[df["שם לקוח"] == "לקוח א"].iloc[0]["_row_id"])
+        id_b = int(df[df["שם לקוח"] == "לקוח ב"].iloc[0]["_row_id"])
+        res = client.post(f"/edit/{id_b}", data={
             "שם לקוח": "לקוח ב מעודכן", "תאריך": "2025-06-02", "עבודה": "ריסוס",
         }, headers=CSRF_HEADER)
         assert res.status_code == 302
         df = mock_gsheet["df"]
-        assert df.at[0, "שם לקוח"] == "לקוח א"          # untouched
-        assert df.at[1, "שם לקוח"] == "לקוח ב מעודכן"    # updated
-        assert df.at[1, "עבודה"] == "ריסוס"
+        assert df[df["_row_id"] == id_a].iloc[0]["שם לקוח"] == "לקוח א"           # untouched
+        assert df[df["_row_id"] == id_b].iloc[0]["שם לקוח"] == "לקוח ב מעודכן"    # updated
+        assert df[df["_row_id"] == id_b].iloc[0]["עבודה"] == "ריסוס"
 
     def test_edit_out_of_range_row_does_not_crash(self, client, mock_gsheet):
         self._seed(mock_gsheet, [
             WorkEntry(client="לקוח א", date="2025-06-01", task="חריש", entered_by="Web").to_dict(),
         ])
-        res = client.post("/edit/5", data={
+        res = client.post("/edit/999999999", data={
             "שם לקוח": "משהו", "תאריך": "2025-06-02", "עבודה": "ריסוס",
         }, headers=CSRF_HEADER)
         assert res.status_code == 302
@@ -380,20 +359,23 @@ class TestSheetMutations:
             WorkEntry(client="לקוח א", date="2025-06-01", task="חריש", entered_by="Web").to_dict(),
             WorkEntry(client="לקוח ב", date="2025-06-02", task="קציר", entered_by="Web").to_dict(),
         ])
-        res = client.post("/delete/0", headers=CSRF_HEADER)
+        df = mock_gsheet["df"]
+        id_a = int(df[df["שם לקוח"] == "לקוח א"].iloc[0]["_row_id"])
+        res = client.post(f"/delete/{id_a}", headers=CSRF_HEADER)
         assert res.status_code == 302
         df = mock_gsheet["df"]
         assert len(df) == 1
-        assert df.at[0, "שם לקוח"] == "לקוח ב"
+        assert df.iloc[0]["שם לקוח"] == "לקוח ב"
 
     def test_patch_cell_updates_correct_field(self, client, mock_gsheet):
         self._seed(mock_gsheet, [
             WorkEntry(client="לקוח א", date="2025-06-01", task="חריש", entered_by="Web").to_dict(),
         ])
-        res = client.patch("/api/entries/0", json={"field": "שעות", "value": "7.5"},
+        row_id = int(mock_gsheet["df"].iloc[0]["_row_id"])
+        res = client.patch(f"/api/entries/{row_id}", json={"field": "שעות", "value": "7.5"},
                             headers=CSRF_HEADER, content_type="application/json")
         assert res.status_code == 200
-        assert mock_gsheet["df"].at[0, "שעות"] == "7.5"
+        assert mock_gsheet["df"].iloc[0]["שעות"] == "7.5"
 
     def test_dashboard_reflects_seeded_data(self, client, mock_gsheet):
         self._seed(mock_gsheet, [
@@ -574,9 +556,10 @@ class TestSecurity:
             assert res.status_code == 200
             assert "ניסיונות" in res.data.decode("utf-8") or "המתן" in res.data.decode("utf-8")
 
-    def test_manager_password_hashed_in_memory(self):
-        from app import _current_password_hash
-        assert _is_hashed(_current_password_hash)
+    def test_manager_password_hashed_in_db(self, mock_gsheet):
+        from gadash.models_db import Manager
+        manager = Manager.query.filter_by(tenant_id=mock_gsheet.tenant_id).first()
+        assert _is_hashed(manager.password_hash)
 
     def test_search_regex_injection_safe(self, client):
         # A raw regex string should not crash the server
@@ -600,12 +583,13 @@ class TestBotModule:
         from gadash.bot import (MENU, CLIENT, DATE, TASK, FIELD, CROP,
                                  AMOUNT, HOURS, TOOL, OPERATOR, NOTE,
                                  CONFIRM, SEARCH, EDIT_SELECT,
-                                 REGISTER_NAME, REGISTER_PASSWORD)
+                                 REGISTER_TENANT, REGISTER_NAME, REGISTER_PASSWORD,
+                                 CONFIRM_UNDO)
         states = [MENU, CLIENT, DATE, TASK, FIELD, CROP, AMOUNT, HOURS,
                   TOOL, OPERATOR, NOTE, CONFIRM, SEARCH, EDIT_SELECT,
-                  REGISTER_NAME, REGISTER_PASSWORD]
-        assert len(states) == 16
-        assert len(set(states)) == 16  # all unique
+                  REGISTER_TENANT, REGISTER_NAME, REGISTER_PASSWORD, CONFIRM_UNDO]
+        assert len(states) == 18
+        assert len(set(states)) == 18  # all unique
 
     def test_task_choices_cover_valid_tasks(self):
         from gadash.bot import TASK_CHOICES
@@ -618,65 +602,17 @@ class TestBotModule:
         assert isinstance(MENU_KEYBOARD, list)
         assert ["כן", "לא"] in CONFIRM_KEYBOARD
 
-    def test_recent_clients_markup_returns_markup_or_remove(self):
+    def test_recent_clients_markup_returns_markup_or_remove(self, mock_gsheet):
         from gadash.bot import _recent_clients_markup
         from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove
-        result = _recent_clients_markup()
+        result = _recent_clients_markup(mock_gsheet.tenant_id)
         assert isinstance(result, (ReplyKeyboardMarkup, ReplyKeyboardRemove))
 
 
 class TestVoiceEntry:
-    """🎤 Voice-note job reporting: Gemini transcribes + extracts fields, this
-    module turns that into the same shape confirm() already knows how to save."""
-
-    def test_strip_json_fences_removes_markdown_wrapper(self):
-        from gadash.bot import _strip_json_fences
-        assert _strip_json_fences('```json\n{"a": 1}\n```') == '{"a": 1}'
-        assert _strip_json_fences('{"a": 1}') == '{"a": 1}'
-
-    def test_normalize_task_exact_match(self):
-        from gadash.bot import _normalize_task
-        assert _normalize_task("קציר") == "קציר"
-
-    def test_normalize_task_fuzzy_match(self):
-        from gadash.bot import _normalize_task
-        assert _normalize_task("עשינו חריש היום") == "חריש"
-
-    def test_normalize_task_unrecognized_falls_back_to_other(self):
-        from gadash.bot import _normalize_task
-        assert _normalize_task("משהו מוזר לגמרי") == "אחר"
-        assert _normalize_task("") == "אחר"
-
-    def test_fields_from_voice_json_happy_path(self):
-        from gadash.bot import _fields_from_voice_json
-        raw = json.dumps({
-            "שם לקוח": "איתמר", "תאריך": "2026-06-01", "עבודה": "ריסוס",
-            "שם חלקה": "חלקה ב", "גידול": "חיטה", "כמות": "30 דונם",
-            "שעות": "3.5", "כלי": "מרסס", "מפעיל": "דני", "הערות": "",
-        })
-        fields = _fields_from_voice_json(raw)
-        assert fields["שם לקוח"] == "איתמר"
-        assert fields["עבודה"] == "ריסוס"
-        assert fields["תאריך"] == "2026-06-01"
-
-    def test_fields_from_voice_json_defaults_missing_date_to_today(self):
-        from gadash.bot import _fields_from_voice_json
-        from datetime import date
-        raw = json.dumps({"שם לקוח": "רוזה", "עבודה": "קציר"})
-        fields = _fields_from_voice_json(raw)
-        assert fields["תאריך"] == date.today().strftime("%Y-%m-%d")
-
-    def test_fields_from_voice_json_strips_code_fences(self):
-        from gadash.bot import _fields_from_voice_json
-        raw = '```json\n{"שם לקוח": "מאי", "עבודה": "דיסוק"}\n```'
-        fields = _fields_from_voice_json(raw)
-        assert fields["שם לקוח"] == "מאי"
-        assert fields["עבודה"] == "דיסוק"
-
-    def test_fields_from_voice_json_malformed_raises(self):
-        from gadash.bot import _fields_from_voice_json
-        with pytest.raises(json.JSONDecodeError):
-            _fields_from_voice_json("not json at all")
+    """🎤 Voice-note job reporting: Gemini transcribes + extracts fields (see
+    tests/test_ai_extract.py for the extraction logic itself), this module
+    turns that into the same shape confirm() already knows how to save."""
 
     def test_voice_entry_registered_in_conversation(self):
         # Guards against the handler existing but never being wired up.
@@ -685,15 +621,19 @@ class TestVoiceEntry:
         src = inspect.getsource(bot_module.start_telegram_bot)
         assert "voice_entry" in src
 
-    def test_voice_entry_full_handler_with_mocked_telegram_and_gemini(self, monkeypatch):
+    def test_voice_entry_full_handler_with_mocked_telegram_and_gemini(self, monkeypatch, mock_gsheet):
         # Drives the actual async handler (not just the pure helpers) through a
         # fake Telegram Update and a fake Gemini response, since there's no real
         # BOT_TOKEN/GEMINI_API_KEY available to hit the live APIs from here.
         import asyncio
         from unittest.mock import AsyncMock, MagicMock
         import gadash.bot as bot_module
+        from gadash import ai_extract
+        from gadash.workers import _add_worker, _link_worker_telegram
 
         monkeypatch.setenv("GEMINI_API_KEY", "fake-key-for-test")
+        _add_worker(mock_gsheet.tenant_id, "בודק קולי", "pw12345")
+        _link_worker_telegram(mock_gsheet.tenant_id, "בודק קולי", 999999)
 
         fake_response = MagicMock()
         fake_response.text = json.dumps({
@@ -705,7 +645,7 @@ class TestVoiceEntry:
         fake_model.generate_content.return_value = fake_response
         fake_genai = MagicMock()
         fake_genai.GenerativeModel.return_value = fake_model
-        monkeypatch.setattr(bot_module, "_genai", fake_genai)
+        monkeypatch.setattr(ai_extract, "_genai", fake_genai)
 
         voice_file = MagicMock()
         voice_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"fake-ogg-audio"))
@@ -741,12 +681,16 @@ class TestVoiceEntry:
         assert "איתמר" in processing_msg.edit_text.call_args[0][0]
         assert message.reply_text.await_count == 2  # "מקשיב..." + confirm-keyboard prompt
 
-    def test_voice_entry_no_client_name_stays_on_menu(self, monkeypatch):
+    def test_voice_entry_no_client_name_stays_on_menu(self, monkeypatch, mock_gsheet):
         import asyncio
         from unittest.mock import AsyncMock, MagicMock
         import gadash.bot as bot_module
+        from gadash import ai_extract
+        from gadash.workers import _add_worker, _link_worker_telegram
 
         monkeypatch.setenv("GEMINI_API_KEY", "fake-key-for-test")
+        _add_worker(mock_gsheet.tenant_id, "בודק קולי", "pw12345")
+        _link_worker_telegram(mock_gsheet.tenant_id, "בודק קולי", 999999)
 
         fake_response = MagicMock()
         fake_response.text = json.dumps({"שם לקוח": "", "עבודה": "חריש"})
@@ -754,7 +698,7 @@ class TestVoiceEntry:
         fake_model.generate_content.return_value = fake_response
         fake_genai = MagicMock()
         fake_genai.GenerativeModel.return_value = fake_model
-        monkeypatch.setattr(bot_module, "_genai", fake_genai)
+        monkeypatch.setattr(ai_extract, "_genai", fake_genai)
 
         voice_file = MagicMock()
         voice_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"audio"))
@@ -775,21 +719,27 @@ class TestVoiceEntry:
         result_state = asyncio.run(bot_module.voice_entry(update, context))
 
         assert result_state == bot_module.MENU
-        assert context.user_data == {}  # never populated — nothing to confirm/save
+        # Only the tenant/worker bookkeeping is set — no WorkEntry field made
+        # it in, since there was nothing to confirm/save.
+        assert set(context.user_data.keys()) == {"_tenant_id", "_worker_name"}
         assert "לקוח" in processing_msg.edit_text.call_args[0][0]
 
-    def test_voice_entry_gemini_error_falls_back_gracefully(self, monkeypatch):
+    def test_voice_entry_gemini_error_falls_back_gracefully(self, monkeypatch, mock_gsheet):
         import asyncio
         from unittest.mock import AsyncMock, MagicMock
         import gadash.bot as bot_module
+        from gadash import ai_extract
+        from gadash.workers import _add_worker, _link_worker_telegram
 
         monkeypatch.setenv("GEMINI_API_KEY", "fake-key-for-test")
+        _add_worker(mock_gsheet.tenant_id, "בודק קולי", "pw12345")
+        _link_worker_telegram(mock_gsheet.tenant_id, "בודק קולי", 999999)
 
         fake_model = MagicMock()
         fake_model.generate_content.side_effect = RuntimeError("network blip")
         fake_genai = MagicMock()
         fake_genai.GenerativeModel.return_value = fake_model
-        monkeypatch.setattr(bot_module, "_genai", fake_genai)
+        monkeypatch.setattr(ai_extract, "_genai", fake_genai)
 
         voice_file = MagicMock()
         voice_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"audio"))
@@ -812,3 +762,263 @@ class TestVoiceEntry:
         assert result_state == bot_module.MENU
         processing_msg.edit_text.assert_awaited_once()
         assert "לא הצלחתי" in processing_msg.edit_text.call_args[0][0]
+
+
+
+class _TelegramHelpers:
+    """Fake Telegram Update/context plus tiny DB seeding helpers (not collected
+    as tests — see the Test* classes below)."""
+
+    def _update(self, text="", display_name="Telegram Display Name"):
+        from unittest.mock import AsyncMock, MagicMock
+        update = MagicMock()
+        update.message.text = text
+        update.message.from_user.full_name = display_name
+        update.message.reply_text = AsyncMock()
+        return update
+
+    def _context(self, tenant_id, worker_name):
+        from unittest.mock import MagicMock
+        context = MagicMock()
+        context.user_data = {"_tenant_id": tenant_id, "_worker_name": worker_name}
+        return context
+
+    def _replies(self, update):
+        return [c.args[0] for c in update.message.reply_text.call_args_list]
+
+    def _entry(self, tenant_id, client, by):
+        from gadash.db import append_work_entry
+        append_work_entry(tenant_id, WorkEntry(client=client, date="2026-10-20", task="חריש", entered_by=by))
+
+    def _clients(self, tenant_id):
+        from gadash.db import load_work_entries
+        return list(load_work_entries(tenant_id)["שם לקוח"])
+
+
+class TestTelegramUndo(_TelegramHelpers):
+    """/undo used to delete the tenant's last row — whoever entered it — with
+    no confirmation. It now offers only the caller's own last entry (matched
+    on the verified worker name) and asks first."""
+
+    def test_offers_only_the_callers_own_last_entry_then_deletes_it_on_yes(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        from gadash.db import read_audit_log
+        t = mock_gsheet.tenant_id
+        self._entry(t, "ראשון", "דני")
+        self._entry(t, "אחרון-של-דני", "דני")
+        self._entry(t, "של-אורי", "אורי")  # newest in the tenant, not דני's
+        context = self._context(t, "דני")
+
+        ask = self._update()
+        assert asyncio.run(bot.bot_undo(ask, context)) == bot.CONFIRM_UNDO
+        assert "אחרון-של-דני" in self._replies(ask)[0] and "של-אורי" not in self._replies(ask)[0]
+        assert len(self._clients(t)) == 3  # asked, not deleted
+
+        yes = self._update("כן")
+        assert asyncio.run(bot.confirm_undo(yes, context)) == bot.MENU
+        assert self._clients(t) == ["ראשון", "של-אורי"]
+        assert any(e["action"] == "undo" and e["user"] == "דני" for e in read_audit_log(t))
+        assert "_undo_row_id" not in context.user_data
+
+    def test_declining_keeps_the_entry(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        t = mock_gsheet.tenant_id
+        self._entry(t, "x", "דני")
+        context = self._context(t, "דני")
+        asyncio.run(bot.bot_undo(self._update(), context))
+        assert asyncio.run(bot.confirm_undo(self._update("לא"), context)) == bot.MENU
+        assert self._clients(t) == ["x"]
+
+    def test_a_worker_with_no_entries_of_their_own_is_told_so(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        t = mock_gsheet.tenant_id
+        self._entry(t, "של-אורי", "אורי")
+        update = self._update()
+        assert asyncio.run(bot.bot_undo(update, self._context(t, "דני"))) == bot.MENU
+        assert "אין לך רשומות" in self._replies(update)[0]
+        assert self._clients(t) == ["של-אורי"]
+
+    def test_telegram_display_name_cannot_be_used_to_reach_another_workers_entry(self, mock_gsheet):
+        """A worker who sets their Telegram name to "דני" gains nothing: the
+        entry is matched on the registered worker name, not the display name."""
+        import asyncio
+        import gadash.bot as bot
+        t = mock_gsheet.tenant_id
+        self._entry(t, "של-דני", "דני")
+        update = self._update(display_name="דני")
+        assert asyncio.run(bot.bot_undo(update, self._context(t, "אורי"))) == bot.MENU
+        assert "אין לך רשומות" in self._replies(update)[0]
+        assert self._clients(t) == ["של-דני"]
+
+    def test_entry_already_gone_by_confirmation_time(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        from gadash.db import delete_work_entry
+        t = mock_gsheet.tenant_id
+        self._entry(t, "x", "דני")
+        context = self._context(t, "דני")
+        asyncio.run(bot.bot_undo(self._update(), context))
+        delete_work_entry(t, context.user_data["_undo_row_id"])  # e.g. removed on the website
+        update = self._update("כן")
+        asyncio.run(bot.confirm_undo(update, context))
+        assert "כבר לא קיימת" in self._replies(update)[0]
+
+    def test_unregistered_caller_is_sent_to_start_instead_of_crashing(self):
+        import asyncio
+        from unittest.mock import MagicMock
+        import gadash.bot as bot
+        from telegram.ext import ConversationHandler
+        context = MagicMock()
+        context.user_data = {}
+        update = self._update()
+        assert asyncio.run(bot.bot_undo(update, context)) == ConversationHandler.END
+        assert "/start" in self._replies(update)[0]
+
+    def test_new_entries_record_the_worker_name_not_the_telegram_display_name(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        from gadash.db import load_work_entries
+        t = mock_gsheet.tenant_id
+        context = self._context(t, "דני")
+        context.user_data.update({"שם לקוח": "גל", "תאריך": "2026-10-20", "עבודה": "חריש"})
+        asyncio.run(bot.confirm(self._update("כן", display_name="Some Display Name"), context))
+        assert load_work_entries(t).iloc[0]["מזין"] == "דני"
+
+    def test_confirm_undo_is_wired_into_the_conversation(self):
+        import inspect
+        import gadash.bot as bot
+        src = inspect.getsource(bot.start_telegram_bot)
+        assert "CONFIRM_UNDO" in src and "confirm_undo" in src
+
+
+
+class TestTelegramShowsOnlyOwnEntries:
+    """The recent list, the search, and the edit picker used to read the whole
+    tenant. They now read only the signed-in worker's entries, like the
+    website's worker portal."""
+
+    helpers = _TelegramHelpers()
+
+    def _seed(self, t):
+        for client, by in [("של-דני-1", "דני"), ("של-אורי-1", "אורי"), ("של-דני-2", "דני"), ("עוד-של-אורי", "אורי")]:
+            self.helpers._entry(t, client, by)
+
+    def test_recent_list_shows_only_own_entries(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        self._seed(mock_gsheet.tenant_id)
+        update = self.helpers._update()
+        asyncio.run(bot.bot_recent(update, self.helpers._context(mock_gsheet.tenant_id, "דני")))
+        text = self.helpers._replies(update)[0]
+        assert text.count("דני") == 2 and "אורי" not in text
+
+    def test_recent_list_when_the_worker_has_none(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        self.helpers._entry(mock_gsheet.tenant_id, "של-אורי", "אורי")
+        update = self.helpers._update()
+        asyncio.run(bot.bot_recent(update, self.helpers._context(mock_gsheet.tenant_id, "דני")))
+        assert "אין לך עבודות" in self.helpers._replies(update)[0]
+
+    def test_search_finds_only_own_entries(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        self._seed(mock_gsheet.tenant_id)
+        context = self.helpers._context(mock_gsheet.tenant_id, "דני")
+
+        both = self.helpers._update("של")  # matches all four clients in the tenant
+        asyncio.run(bot.bot_search_results(both, context))
+        assert "נמצאו 2" in self.helpers._replies(both)[0]
+
+        theirs = self.helpers._update("עוד-של-אורי")  # exists, but isn't דני's
+        asyncio.run(bot.bot_search_results(theirs, context))
+        assert "לא נמצאו תוצאות" in self.helpers._replies(theirs)[0]
+
+    def test_edit_picker_offers_only_own_entries(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        from gadash.db import load_work_entries
+        t = mock_gsheet.tenant_id
+        self._seed(t)
+        context = self.helpers._context(t, "דני")
+        update = self.helpers._update()
+        assert asyncio.run(bot.bot_edit_last(update, context)) == bot.EDIT_SELECT
+
+        own_ids = list(load_work_entries(t, entered_by="דני")["_row_id"])
+        assert context.user_data["_edit_row_ids"] == own_ids and len(own_ids) == 2
+        text = self.helpers._replies(update)[0]
+        assert "2." in text and "3." not in text
+
+    def test_edit_picker_when_the_worker_has_none(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        self.helpers._entry(mock_gsheet.tenant_id, "של-אורי", "אורי")
+        update = self.helpers._update()
+        assert asyncio.run(bot.bot_edit_last(update, self.helpers._context(mock_gsheet.tenant_id, "דני"))) == bot.MENU
+        assert "אין לך עבודות" in self.helpers._replies(update)[0]
+
+    def test_choosing_an_entry_shows_its_details(self, mock_gsheet):
+        import asyncio
+        import gadash.bot as bot
+        t = mock_gsheet.tenant_id
+        self._seed(t)
+        context = self.helpers._context(t, "דני")
+        asyncio.run(bot.bot_edit_last(self.helpers._update(), context))
+        pick = self.helpers._update("1")
+        asyncio.run(bot.bot_edit_select(pick, context))
+        reply = self.helpers._replies(pick)[0]
+        assert "של-דני-1" in reply and "/edit/" in reply
+
+    def test_a_stale_or_foreign_row_id_cannot_reveal_someone_elses_entry(self, mock_gsheet):
+        """The picked id comes from per-conversation state; even if it pointed
+        at another worker's row, the details are read through the own-entries
+        view, so nothing leaks."""
+        import asyncio
+        import gadash.bot as bot
+        from gadash.db import load_work_entries
+        t = mock_gsheet.tenant_id
+        self._seed(t)
+        foreign_id = int(load_work_entries(t, entered_by="אורי").iloc[-1]["_row_id"])
+        context = self.helpers._context(t, "דני")
+        context.user_data["_edit_row_ids"] = [foreign_id]
+        pick = self.helpers._update("1")
+        asyncio.run(bot.bot_edit_select(pick, context))
+        reply = self.helpers._replies(pick)[0]
+        assert "כבר לא קיימת" in reply and "עוד-של-אורי" not in reply
+
+
+
+class TestNoTelegramReminders:
+    """The 08:00 summary and 18:00 "don't forget to report" messages were
+    removed. Signing in must no longer subscribe anyone to them."""
+
+    def test_starting_the_bot_does_not_subscribe_the_worker(self, mock_gsheet):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        import gadash.bot as bot
+        from gadash.db import get_subscribers
+        from gadash.workers import _add_worker, _link_worker_telegram
+
+        t = mock_gsheet.tenant_id
+        _add_worker(t, "דני", "pw12345")
+        _link_worker_telegram(t, "דני", 424242)
+        update = MagicMock()
+        update.message.from_user.id = 424242
+        update.message.text = "/start"
+        update.message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.user_data = {}
+
+        assert asyncio.run(bot.start(update, context)) == bot.MENU
+        assert context.user_data["_worker_name"] == "דני"  # signed in as before
+        assert get_subscribers(t) == set()
+
+    def test_no_daily_jobs_are_scheduled(self):
+        import inspect
+        import gadash.bot as bot
+        src = inspect.getsource(bot.start_telegram_bot)
+        assert "run_daily" not in src and "job_queue" not in src
+        assert not hasattr(bot, "_morning_job") and not hasattr(bot, "_evening_job")
