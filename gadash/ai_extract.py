@@ -106,13 +106,23 @@ def _call_gemini(parts: list, model_name: str) -> str:
     return model.generate_content(parts).text
 
 
+def _prompt() -> str:
+    """EXTRACTION_PROMPT plus today's date. Without it the model guesses what
+    "אתמול" or "20.12" mean, and can be months or years off."""
+    today = date.today()
+    weekday = ("שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת", "ראשון")[today.weekday()]
+    return (f"{EXTRACTION_PROMPT}\n\nהיום יום {weekday}, {today.isoformat()}. חשב תאריכים יחסיים "
+            "(כמו 'אתמול' או 'ביום ראשון') לפי התאריך הזה. "
+            "הדיווח הוא על עבודה שכבר בוצעה, ולכן התאריך לעולם לא אחרי היום: תאריך בלי שנה שעוד לא הגיע השנה שייך לשנה שעברה.")
+
+
 def extract_fields_from_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> dict:
     """Synchronous/blocking — async callers (e.g. the Telegram bot) should run
     this via asyncio.to_thread rather than await it directly."""
-    raw = _call_gemini([{"mime_type": mime_type, "data": audio_bytes}, EXTRACTION_PROMPT], AUDIO_MODEL)
+    raw = _call_gemini([{"mime_type": mime_type, "data": audio_bytes}, _prompt()], AUDIO_MODEL)
     return _fields_from_json(raw)
 
 
 def extract_fields_from_text(text: str) -> dict:
-    raw = _call_gemini([f"{EXTRACTION_PROMPT}\n\nההודעה שהתקבלה:\n{text}"], TEXT_MODEL)
+    raw = _call_gemini([f"{_prompt()}\n\nההודעה שהתקבלה:\n{text}"], TEXT_MODEL)
     return _fields_from_json(raw)
