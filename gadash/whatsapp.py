@@ -30,9 +30,9 @@ import requests
 from sqlalchemy import delete
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from gadash import ai_extract
+from gadash import ai_extract, matching
 from gadash.auth import get_tenant_id_by_slug
-from gadash.db import delete_work_entry_by, last_work_entry_by, log_audit, recent_work_entries_by, update_work_entry_by
+from gadash.db import delete_work_entry_by, known_names, last_work_entry_by, log_audit, recent_work_entries_by, update_work_entry_by
 from gadash.models import VALID_TASKS, WorkEntry
 from gadash.models_db import WhatsAppProcessedMessage, WhatsAppSession, db
 from gadash.service import create_entry
@@ -282,10 +282,15 @@ def handle_message(phone: str, text: str | None, audio_bytes: bytes | None,
     if button_id in _COMMAND_BUTTONS:
         text = _COMMAND_BUTTONS[button_id]
     elif button_id is not None:
-        answer, _, token = button_id.partition(":")
-        if answer not in ("yes", "no") or session is None or session.get("token") != token:
+        answer, token, label = (button_id.split(":", 2) + ["", ""])[:3]
+        if answer not in ("yes", "no", "use") or session is None or session.get("token") != token:
             return _STALE_BUTTON_MESSAGE
-        text = "כן" if answer == "yes" else "לא"
+        if answer == "use":
+            if label not in session.get("suggest", {}):
+                return _STALE_BUTTON_MESSAGE
+            text = f"שנה {label} ל{session['suggest'][label]}"
+        else:
+            text = "כן" if answer == "yes" else "לא"
     if session is None:
         worker = _get_worker_by_whatsapp_number(phone)
         if not worker:
@@ -381,14 +386,42 @@ def _step_report(session: dict, text: str, audio_bytes: bytes | None) -> str:
     if not fields["שם לקוח"]:
         return "לא זיהיתי שם לקוח בהודעה. נסה שוב ותזכיר את שם הלקוח."
 
+    _use_existing_spelling(session["tenant_id"], fields, _NAME_KEYS)
     session["pending_fields"] = fields
     session["state"] = "CONFIRM"
     session.pop("token", None)
     return _confirm_reply(session, _confirm_prompt(fields))
 
 
+# Fields matched against existing names, with the word a worker types for each.
+_NAME_KEYS = {"שם לקוח": "לקוח", "שם חלקה": "חלקה"}
+_NAME_ICONS = {"שם לקוח": "👤", "שם חלקה": "📍"}
+
+
+def _use_existing_spelling(tenant_id: int, fields: dict, keys) -> None:
+    known = known_names(tenant_id)
+    for key in keys:
+        if fields.get(key):
+            fields[key] = matching.canonical(fields[key], known[key], key == "שם חלקה")
+
+
 def _confirm_reply(session: dict, text: str) -> Reply:
-    return Reply(text, _answer_buttons(session, "✅ שמור", "❌ בטל"))
+    """The reply while a report waits for כן/לא: save and cancel buttons, and,
+    when a name is close to one that already exists, a question about it."""
+    buttons = _answer_buttons(session, "✅ שמור", "❌ בטל")
+    fields, known = session["pending_fields"], known_names(session["tenant_id"])
+    session["suggest"] = {}
+    for key, label in _NAME_KEYS.items():
+        options = matching.similar(fields.get(key, ""), known[key], key == "שם חלקה")
+        if not options:
+            continue
+        names = " או ".join(f"*{o}*" for o in options)
+        text += f"\n\n❓ {label} *{fields[key]}* לא קיים עדיין. התכוונת ל{names}? שלח *שנה {label} ל{options[0]}*."
+        if len(buttons) < 3:  # WhatsApp allows three
+            session["suggest"][label] = options[0]
+            title = f"{_NAME_ICONS[key]} {options[0]}"[:20]
+            buttons += ((f"use:{session['token']}:{label}", title),)
+    return Reply(text, buttons)
 
 
 def _recent_reports(session: dict) -> str:
@@ -517,6 +550,9 @@ def _step_edit(session: dict, text: str) -> str | None:
         error = _apply_edit(fields, tokens)
         if error:
             return error
+    # Only names just typed: a saved entry being fixed keeps its other spellings.
+    changed = [k for k in _NAME_KEYS if fields.get(k) != session["pending_fields"].get(k)]
+    _use_existing_spelling(session["tenant_id"], fields, changed)
     session["pending_fields"] = fields
     return _confirm_prompt(fields, intro="✏️ עודכן.\n\n")
 

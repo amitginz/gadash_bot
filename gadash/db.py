@@ -135,6 +135,20 @@ def recent_work_entries_by(tenant_id: int, entered_by: str, limit: int) -> list:
              "שם חלקה": r.field_name or "", "שעות": r.hours or ""} for r in rows]
 
 
+def known_names(tenant_id: int) -> dict:
+    """The tenant's existing client and field names, each with how many entries
+    use it. Fields drawn on the map count even before any work is logged there."""
+    names = {}
+    for key, column in (("שם לקוח", WorkEntryRow.client), ("שם חלקה", WorkEntryRow.field_name)):
+        rows = (db.session.query(column, func.count()).filter(WorkEntryRow.tenant_id == tenant_id)
+                .group_by(column).all())
+        names[key] = {name.strip(): n for name, n in rows if name and name.strip()}
+    for (name,) in db.session.query(Field.name).filter(Field.tenant_id == tenant_id):
+        if name and name.strip():
+            names["שם חלקה"].setdefault(name.strip(), 0)
+    return names
+
+
 def update_work_entry_by(tenant_id: int, row_id: int, entered_by: str, entry: WorkEntry) -> bool:
     """Overwrite one entry only if `entered_by` created it, leaving who entered
     it as it was. False if there was nothing to update (gone, or not theirs)."""
