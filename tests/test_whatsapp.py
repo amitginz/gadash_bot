@@ -872,3 +872,62 @@ class TestExtractionFailure:
         assert "נסה שוב" in reply
         assert _state("972500000061") == "IDLE"
         assert load_work_entries(mock_gsheet.tenant_id).empty
+
+
+class TestEditedDateIsNeverInTheFuture:
+
+    @pytest.mark.parametrize("value, expected", [
+        ("20.12", "2026-12-20"),
+        ("26.12", "2026-12-26"),  # today
+        ("28.12", "2025-12-28"),  # not reached yet this year
+        ("29.2", None),           # no 29 February in either year
+    ])
+    def test_day_and_month_mean_the_latest_one_that_has_passed(self, monkeypatch, value, expected):
+        from datetime import date
+
+        class FrozenDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 26)
+
+        monkeypatch.setattr(whatsapp, "date", FrozenDate)
+        assert whatsapp._parse_date(value) == expected
+
+    def test_explicit_future_date_is_refused_and_changes_nothing(self, mock_gsheet, monkeypatch):
+        phone = _start_pending_report(mock_gsheet, monkeypatch)
+        reply = whatsapp.handle_message(phone, "שנה תאריך ל-2099-01-01", None)
+        assert "עתידי" in reply
+        assert _pending_fields(phone)["תאריך"] == PENDING["תאריך"]
+
+
+class TestHelpAndEditAfterSave:
+
+    PHONE = "972500000070"
+
+    def _worker(self, tenant_id):
+        from gadash.workers import _add_worker, _link_worker_whatsapp
+        _add_worker(tenant_id, "דני", "pw12345")
+        _link_worker_whatsapp(tenant_id, "דני", self.PHONE)
+
+    @pytest.mark.parametrize("command", ["עזרה", "help", "?", " עזרה. "])
+    def test_help_is_answered_without_calling_the_model(self, mock_gsheet, monkeypatch, command):
+        self._worker(mock_gsheet.tenant_id)
+        extract = MagicMock()
+        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
+        assert whatsapp.handle_message(self.PHONE, command, None) == whatsapp.HELP_MESSAGE
+        extract.assert_not_called()
+
+    def test_help_keeps_the_pending_report_open(self, mock_gsheet, monkeypatch):
+        phone = _start_pending_report(mock_gsheet, monkeypatch)
+        assert whatsapp.handle_message(phone, "עזרה", None) == whatsapp.HELP_MESSAGE
+        assert _state(phone) == "CONFIRM"
+        assert _pending_fields(phone)["שם לקוח"] == PENDING["שם לקוח"]
+
+    @pytest.mark.parametrize("command", ["שנה שעות ל-7", "שנה ל7 שעות", "תקן לקוח לאבי"])
+    def test_edit_with_nothing_pending_is_explained(self, mock_gsheet, monkeypatch, command):
+        self._worker(mock_gsheet.tenant_id)
+        extract = MagicMock()
+        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
+        assert whatsapp.handle_message(self.PHONE, command, None) == whatsapp.EDIT_AFTER_SAVE_MESSAGE
+        assert _state(self.PHONE) == "IDLE"
+        extract.assert_not_called()

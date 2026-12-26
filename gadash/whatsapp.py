@@ -152,6 +152,21 @@ WELCOME_MESSAGE = (
     "כדי להתחיל, שלח לי את קוד החברה שקיבלת מהמנהל שלך."
 )
 
+HELP_MESSAGE = (
+    "ℹ️ *איך משתמשים בבוט*\n\n"
+    "*דיווח:* שלח הודעה או הקלטה עם לקוח, עבודה, חלקה ושעות, למשל:\n"
+    "_ריססתי אתמול אצל משה כהן בחלקה הצפונית 4 שעות_\n\n"
+    "*לפני שמירה:* *כן* לשמירה, *לא* לביטול, או תיקון: *שנה שעות ל-5*.\n"
+    "*אחרי שמירה:* *מחק אחרון* מוחק את הדיווח האחרון שלך."
+)
+
+EDIT_AFTER_SAVE_MESSAGE = (
+    "אין כרגע דיווח שממתין לאישור, ודיווח שכבר נשמר אי אפשר לתקן כאן.\n"
+    "אם זה הדיווח האחרון שלך: שלח *מחק אחרון*, ואז שלח אותו מחדש עם הפרטים הנכונים."
+)
+
+_HELP_COMMANDS = {"עזרה", "help", "?"}
+
 # (emoji, friendly label) per ai_extract field, for the pre-save summary —
 # keeps the raw internal Hebrew keys off the screen and makes each line easy
 # to scan on a phone. Falls back to a bullet + the raw key for anything new.
@@ -228,12 +243,16 @@ def _dispatch(phone: str, session: dict, text: str, audio_bytes: bytes | None) -
         return _step_register_name(session, text)
     if state == "REGISTER_PASSWORD":
         return _step_register_password(phone, session, text)
+    if _normalize_answer(text) in _HELP_COMMANDS:
+        return HELP_MESSAGE  # any pending confirmation stays open
     if state == "CONFIRM":
         return _step_confirm(session, text)
     if state == "CONFIRM_DELETE":
         return _step_confirm_delete(session, text)
     if _is_delete_last_command(text):
         return _step_delete_last(session)
+    if text.split()[:1] and text.split()[0] in _EDIT_VERBS:
+        return EDIT_AFTER_SAVE_MESSAGE  # nothing pending, so not a new report
     return _step_report(session, text, audio_bytes)
 
 
@@ -349,12 +368,16 @@ def _parse_date(text: str) -> str | None:
             return datetime.strptime(text, fmt).date().isoformat()
         except ValueError:
             pass
-    m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})", text)  # day/month, this year
+    m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})", text)  # day/month
     if m:
-        try:
-            return date(today.year, int(m[2]), int(m[1])).isoformat()
-        except ValueError:
-            pass
+        # Reports are of work already done: the latest such day that has passed.
+        for year in (today.year, today.year - 1):
+            try:
+                parsed = date(year, int(m[2]), int(m[1]))
+            except ValueError:
+                continue
+            if parsed <= today:
+                return parsed.isoformat()
     return None
 
 
@@ -387,6 +410,8 @@ def _validated_edit(key: str, value: str) -> tuple[str | None, str | None]:
         parsed = _parse_date(value)
         if parsed is None:
             return None, "לא הבנתי את התאריך. אפשר: 2026-10-19, 19/10/2026, היום או אתמול."
+        if parsed > date.today().isoformat():
+            return None, "אי אפשר לדווח על תאריך עתידי. בדוק את התאריך ושלח שוב."
         return parsed, None
     return value, None
 
