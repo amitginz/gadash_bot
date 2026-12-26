@@ -5,6 +5,7 @@ output, which is what actually determines correctness regardless of which
 channel (voice audio or typed text) produced the input.
 """
 import json
+from datetime import date
 
 import pytest
 
@@ -79,3 +80,61 @@ def test_match_task_returns_none_instead_of_defaulting_to_other():
     assert ai_extract.match_task("שחייה") is None
     assert ai_extract.match_task("") is None
     assert ai_extract._normalize_task("שחייה") == "אחר"  # the lenient sibling still defaults
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("ריסוס חומרי הדברה", "ריסוס"),
+    ("הדברה ואז ריסוס", "הדברה"),
+    ("קציר ואחר כך דיסוק", "קציר"),
+])
+def test_match_task_picks_the_task_named_first(text, expected):
+    assert ai_extract.match_task(text) == expected
+
+
+def _freeze_today(monkeypatch, year, month, day):
+    class FrozenDate(date):
+        @classmethod
+        def today(cls):
+            return cls(year, month, day)
+
+    monkeypatch.setattr(ai_extract, "date", FrozenDate)
+
+
+@pytest.mark.parametrize("day, weekday", [
+    (20, "ראשון"), (21, "שני"), (22, "שלישי"), (23, "רביעי"),
+    (24, "חמישי"), (25, "שישי"), (26, "שבת"),
+])
+def test_prompt_states_today_and_its_hebrew_weekday(monkeypatch, day, weekday):
+    _freeze_today(monkeypatch, 2026, 12, day)
+    assert f"היום יום {weekday}, 2026-12-{day}." in ai_extract._prompt()
+
+
+def _capture_gemini_call(monkeypatch):
+    calls = []
+
+    def fake_call(parts, model_name):
+        calls.append((parts, model_name))
+        return '{"שם לקוח": "משה"}'
+
+    monkeypatch.setattr(ai_extract, "_call_gemini", fake_call)
+    return calls
+
+
+def test_typed_report_uses_the_text_model_and_carries_todays_date(monkeypatch):
+    _freeze_today(monkeypatch, 2026, 12, 25)
+    calls = _capture_gemini_call(monkeypatch)
+    ai_extract.extract_fields_from_text("ריססתי אתמול אצל משה")
+    (parts, model), = calls
+    assert model == ai_extract.TEXT_MODEL
+    assert "2026-12-25" in parts[0]
+    assert parts[0].endswith("ריססתי אתמול אצל משה")
+
+
+def test_voice_report_uses_the_audio_model_and_carries_todays_date(monkeypatch):
+    _freeze_today(monkeypatch, 2026, 12, 25)
+    calls = _capture_gemini_call(monkeypatch)
+    ai_extract.extract_fields_from_audio(b"ogg-bytes")
+    (parts, model), = calls
+    assert model == ai_extract.AUDIO_MODEL
+    assert parts[0] == {"mime_type": "audio/ogg", "data": b"ogg-bytes"}
+    assert "2026-12-25" in parts[1]

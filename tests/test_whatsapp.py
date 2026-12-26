@@ -806,3 +806,69 @@ class TestEditBeforeSaving:
         _fake_gemini(monkeypatch, PENDING)
         prompt = whatsapp.handle_message("972500000052", "דיווח", None)
         assert "שנה שעות ל-5" in prompt and "שנה עבודה לדישון" in prompt
+
+
+class TestWebhookRouteMessages:
+    """What the route itself does with a signed delivery: the parts around
+    handle_message that the conversation tests above don't go through."""
+
+    PHONE = "972500000060"
+
+    @pytest.fixture
+    def sent(self, monkeypatch):
+        monkeypatch.setenv("WHATSAPP_APP_SECRET", "s3cret")
+        replies = []
+        monkeypatch.setattr("gadash.whatsapp.send_text_message",
+                            lambda phone, text: replies.append((phone, text)))
+        return replies
+
+    def _post(self, *messages):
+        body = json.dumps({"entry": [{"changes": [{"value": {"messages": list(messages)}}]}]}).encode()
+        # Meta has no login session, so not the logged-in `client` fixture.
+        import app as app_module
+        return app_module.app.test_client().post("/webhook/whatsapp", data=body, content_type="application/json",
+                           headers={"X-Hub-Signature-256": _sign(body, "s3cret")})
+
+    def _text(self, body, message_id):
+        return {"from": self.PHONE, "id": message_id, "type": "text", "text": {"body": body}}
+
+    def _voice(self, message_id):
+        return {"from": self.PHONE, "id": message_id, "type": "audio", "audio": {"id": "media-1"}}
+
+    def test_same_message_twice_in_one_delivery_is_answered_once(self, mock_gsheet, sent):
+        message = self._text("היי", "wamid.twice")
+        assert self._post(message, message).status_code == 200
+        assert len(sent) == 1
+
+    def test_unsupported_message_is_acknowledged_without_a_reply(self, mock_gsheet, sent):
+        image = {"from": self.PHONE, "id": "wamid.img", "type": "image", "image": {"id": "i"}}
+        assert self._post(image).status_code == 200
+        assert sent == []
+
+    def test_failed_voice_download_tells_the_worker(self, mock_gsheet, sent, monkeypatch):
+        monkeypatch.setattr("gadash.whatsapp.download_media",
+                            MagicMock(side_effect=RuntimeError("boom")))
+        assert self._post(self._voice("wamid.voice")).status_code == 200
+        assert len(sent) == 1
+        assert "לא הצלחתי להוריד" in sent[0][1]
+
+
+class TestExtractionFailure:
+
+    @pytest.mark.parametrize("failure", [
+        RuntimeError("quota exceeded"),
+        ValueError("model did not return JSON"),
+    ])
+    def test_worker_is_asked_to_retry_and_nothing_is_left_pending(self, mock_gsheet, monkeypatch, failure):
+        from gadash.db import load_work_entries
+        from gadash.workers import _add_worker, _link_worker_whatsapp
+        _add_worker(mock_gsheet.tenant_id, "דני", "pw12345")
+        _link_worker_whatsapp(mock_gsheet.tenant_id, "דני", "972500000061")
+        monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", MagicMock(side_effect=failure))
+
+        reply = whatsapp.handle_message("972500000061", "ריססתי אצל משה", None)
+
+        assert "נסה שוב" in reply
+        assert _state("972500000061") == "IDLE"
+        assert load_work_entries(mock_gsheet.tenant_id).empty
