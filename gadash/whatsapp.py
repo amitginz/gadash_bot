@@ -194,7 +194,8 @@ WELCOME_MESSAGE = (
 HELP_MESSAGE = (
     "ℹ️ *איך משתמשים בבוט*\n\n"
     "*דיווח:* שלח הודעה או הקלטה עם לקוח, עבודה, חלקה ושעות, למשל:\n"
-    "_ריססתי אתמול אצל משה כהן בחלקה הצפונית 4 שעות_\n\n"
+    "_ריססתי אתמול אצל משה כהן בחלקה הצפונית 4 שעות_\n"
+    "אפשר כמה עבודות בהודעה אחת. תאשר אותן אחת אחת.\n\n"
     "*לפני שמירה:* *כן* לשמירה, *לא* לביטול, או תיקון: *שנה שעות ל-5*.\n"
     "*אחרי שמירה:* *תקן אחרון* (או ישר *שנה שעות ל-5*) מתקן את הדיווח האחרון שלך, "
     "ו-*מחק אחרון* מוחק אותו.\n"
@@ -204,6 +205,7 @@ HELP_MESSAGE = (
 _HELP_COMMANDS = {"עזרה", "help", "?"}
 _RECENT_COMMANDS = {"הדיווחים האחרונים שלי", "הדיווחים שלי", "דיווחים אחרונים"}
 RECENT_LIMIT = 5
+MAX_JOBS = 5  # from one message
 
 # Buttons that are safe to press at any time (deleting still asks first).
 _COMMAND_BUTTONS = {"cmd:recent": "הדיווחים האחרונים שלי", "cmd:delete": "מחק אחרון",
@@ -374,23 +376,47 @@ def _step_report(session: dict, text: str, audio_bytes: bytes | None) -> str:
         return "🎤 דיווח לא זמין כרגע. נסה שוב מאוחר יותר."
     try:
         if audio_bytes is not None:
-            fields = ai_extract.extract_fields_from_audio(audio_bytes)
+            known = known_names(session["tenant_id"])
+            clients, places = (sorted(known[key], key=known[key].get, reverse=True) for key in _NAME_KEYS)
+            jobs = ai_extract.extract_jobs_from_audio(audio_bytes, clients=clients, fields=places)
         elif text:
-            fields = ai_extract.extract_fields_from_text(text)
+            jobs = ai_extract.extract_jobs_from_text(text)
         else:
             return "שלח הודעה כתובה או הקלטה עם פרטי העבודה — לקוח, סוג עבודה, חלקה, שעות."
     except Exception as e:
         _logger.warning("[WhatsApp] extraction failed: %s", e)
         return "❌ לא הצלחתי לנתח את ההודעה. נסה שוב."
 
-    if not fields["שם לקוח"]:
+    named = [job for job in jobs if job["שם לקוח"]]
+    if not named:
         return "לא זיהיתי שם לקוח בהודעה. נסה שוב ותזכיר את שם הלקוח."
 
+    session["queue"] = named[:MAX_JOBS]
+    session["job_total"] = len(session["queue"])
+    notes = []
+    if len(named) > 1:
+        notes.append(f"📑 זיהיתי {len(named)} עבודות. נאשר אותן אחת אחת.")
+    if len(named) > MAX_JOBS:
+        notes.append(f"אפשר עד {MAX_JOBS} בהודעה אחת, שלח את השאר אחר כך.")
+    for job in jobs:
+        if not job["שם לקוח"]:
+            notes.append(f"⚠️ בלי שם לקוח ולכן לא נכלל: {job['עבודה']}. שלח אותה שוב עם שם הלקוח.")
+    return _next_job(session, "\n".join(notes))
+
+
+def _next_job(session: dict, before: str = "") -> Reply:
+    """Put the next queued job up for confirmation, under `before`."""
+    queue = session["queue"]
+    fields = queue.pop(0)
     _use_existing_spelling(session["tenant_id"], fields, _NAME_KEYS)
     session["pending_fields"] = fields
     session["state"] = "CONFIRM"
-    session.pop("token", None)
-    return _confirm_reply(session, _confirm_prompt(fields))
+    session.pop("token", None)  # the previous job's buttons must not answer this one
+    total = session["job_total"]
+    intro = f"{before}\n\n" if before else ""
+    if total > 1:
+        intro += f"*עבודה {total - len(queue)} מתוך {total}* (לביטול כל הנותרות: *בטל הכל*)\n\n"
+    return _confirm_reply(session, _confirm_prompt(fields, intro=intro))
 
 
 # Fields matched against existing names, with the word a worker types for each.
@@ -449,6 +475,7 @@ def _confirm_prompt(fields: dict, intro: str = "") -> str:
 
 _YES = {"כן", "אישור", "מאשר", "ok", "okay", "yes", "y", "👍"}
 _NO = {"לא", "ביטול", "בטל", "no", "n", "👎"}
+_CANCEL_ALL = "בטל הכל"
 
 
 def _normalize_answer(text: str) -> str:
@@ -583,6 +610,11 @@ def _apply_edit(fields: dict, tokens: list) -> str | None:
 
 def _step_confirm(session: dict, text: str) -> str:
     fields = session.get("pending_fields", {})
+    if _normalize_answer(text) == _CANCEL_ALL and session.get("queue"):
+        count = len(session.pop("queue")) + 1
+        session.pop("pending_fields", None)
+        session["state"] = "IDLE"
+        return f"בוטלו {count} העבודות שנותרו."
     if _is_yes(text):
         tenant_id, worker_name = session["tenant_id"], session["worker_name"]
         session.pop("pending_fields", None)
@@ -596,16 +628,22 @@ def _step_confirm(session: dict, text: str) -> str:
         try:
             entry = WorkEntry.from_bot(fields, worker_name)
             create_entry(tenant_id, entry, worker_name)
-            return Reply("✅ נשמר בהצלחה!\nטעית? שלח *מחק אחרון*.", _AFTER_SAVE_BUTTONS)
         except ValueError as e:
-            return f"❌ שגיאת אימות: {e}"
+            result = f"❌ שגיאת אימות: {e}"
         except Exception as e:
-            return f"❌ שגיאה בשמירה: {e}"
+            result = f"❌ שגיאה בשמירה: {e}"
+        else:
+            if session.get("queue"):
+                return _next_job(session, "✅ נשמר.")
+            return Reply("✅ נשמר בהצלחה!\nטעית? שלח *מחק אחרון*.", _AFTER_SAVE_BUTTONS)
+        return _next_job(session, result) if session.get("queue") else result
     if _is_no(text):
         session.pop("pending_fields", None)
         session["state"] = "IDLE"
         if session.pop("edit_row_id", None) is not None:
             return "בוטל. הרשומה נשארה כמו שהייתה."
+        if session.get("queue"):
+            return _next_job(session, "בוטל.")
         return "בוטל."
     edited = _step_edit(session, text)
     if edited is not None:

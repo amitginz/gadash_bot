@@ -865,7 +865,7 @@ class TestExtractionFailure:
         _add_worker(mock_gsheet.tenant_id, "דני", "pw12345")
         _link_worker_whatsapp(mock_gsheet.tenant_id, "דני", "972500000061")
         monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
-        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", MagicMock(side_effect=failure))
+        monkeypatch.setattr("gadash.ai_extract.extract_jobs_from_text", MagicMock(side_effect=failure))
 
         reply = whatsapp.handle_message("972500000061", "ריססתי אצל משה", None)
 
@@ -913,7 +913,7 @@ class TestHelp:
     def test_help_is_answered_without_calling_the_model(self, mock_gsheet, monkeypatch, command):
         self._worker(mock_gsheet.tenant_id)
         extract = MagicMock()
-        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
+        monkeypatch.setattr("gadash.ai_extract.extract_jobs_from_text", extract)
         assert whatsapp.handle_message(self.PHONE, command, None) == whatsapp.HELP_MESSAGE
         extract.assert_not_called()
 
@@ -959,7 +959,7 @@ class TestButtons:
 
     def test_button_with_nothing_pending_is_not_read_as_a_report(self, mock_gsheet, monkeypatch):
         extract = MagicMock()
-        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
+        monkeypatch.setattr("gadash.ai_extract.extract_jobs_from_text", extract)
         assert "לא בתוקף" in whatsapp.handle_message("972500000080", "✅ שמור", None, "yes:abcd")
         assert whatsapp._load_session("972500000080") is None
         extract.assert_not_called()
@@ -1058,7 +1058,7 @@ class TestFixSavedEntry:
         t = mock_gsheet.tenant_id
         self._setup(t)
         extract = MagicMock()
-        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
+        monkeypatch.setattr("gadash.ai_extract.extract_jobs_from_text", extract)
         before = self._rows(t)
 
         reply = self._say("שנה שעות ל-7")
