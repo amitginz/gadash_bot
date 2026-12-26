@@ -900,7 +900,7 @@ class TestEditedDateIsNeverInTheFuture:
         assert _pending_fields(phone)["תאריך"] == PENDING["תאריך"]
 
 
-class TestHelpAndEditAfterSave:
+class TestHelp:
 
     PHONE = "972500000070"
 
@@ -923,15 +923,6 @@ class TestHelpAndEditAfterSave:
         assert _state(phone) == "CONFIRM"
         assert _pending_fields(phone)["שם לקוח"] == PENDING["שם לקוח"]
 
-    @pytest.mark.parametrize("command", ["שנה שעות ל-7", "שנה ל7 שעות", "תקן לקוח לאבי"])
-    def test_edit_with_nothing_pending_is_explained(self, mock_gsheet, monkeypatch, command):
-        self._worker(mock_gsheet.tenant_id)
-        extract = MagicMock()
-        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
-        assert whatsapp.handle_message(self.PHONE, command, None) == whatsapp.EDIT_AFTER_SAVE_MESSAGE
-        assert _state(self.PHONE) == "IDLE"
-        extract.assert_not_called()
-
 
 def _yes_no(reply):
     (yes, _), (no, _) = reply.buttons
@@ -952,7 +943,7 @@ class TestButtons:
         yes, _ = _yes_no(whatsapp.handle_message(phone, "שנה שעות ל-5", None))
         reply = whatsapp.handle_message(phone, "✅ שמור", None, yes)
         assert "נשמר" in reply
-        assert [i for i, _ in reply.buttons] == ["cmd:recent", "cmd:delete"]
+        assert [i for i, _ in reply.buttons] == ["cmd:fix", "cmd:recent", "cmd:delete"]
         assert list(load_work_entries(mock_gsheet.tenant_id)["שעות"]) == ["5"]
 
     def test_old_save_button_cannot_confirm_a_later_deletion(self, mock_gsheet, monkeypatch):
@@ -1039,3 +1030,115 @@ class TestRecentReports:
         phone = _start_pending_report(mock_gsheet, monkeypatch)
         whatsapp.handle_message(phone, "הדיווחים שלי", None)
         assert _state(phone) == "CONFIRM"
+
+
+class TestFixSavedEntry:
+
+    PHONE = "972500000090"
+
+    def _setup(self, tenant_id):
+        from gadash.db import append_work_entry
+        from gadash.workers import _add_worker, _link_worker_whatsapp
+        _add_worker(tenant_id, "דני", "pw12345")
+        _link_worker_whatsapp(tenant_id, "דני", self.PHONE)
+        for client, by in [("ראשון", "דני"), ("אחרון-של-דני", "דני"), ("של-אורי", "אורי")]:
+            append_work_entry(tenant_id, WorkEntry(client=client, date="2026-10-20", task="חריש",
+                                                   hours="3", tool="טרקטור", entered_by=by))
+
+    def _rows(self, tenant_id):
+        from gadash.db import load_work_entries
+        df = load_work_entries(tenant_id)
+        return list(zip(df["שם לקוח"], df["שעות"], df["כלי"], df["מזין"]))
+
+    def _say(self, text, button=None):
+        return whatsapp.handle_message(self.PHONE, text, None, button)
+
+    def test_edit_command_changes_own_last_entry_only_after_confirming(self, mock_gsheet, monkeypatch):
+        from gadash.db import read_audit_log
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        extract = MagicMock()
+        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
+        before = self._rows(t)
+
+        reply = self._say("שנה שעות ל-7")
+        assert "אחרון-של-דני" in reply and "עוד לא נשמר" in reply
+        assert self._rows(t) == before
+
+        assert "עודכנה" in self._say("כן")
+        assert self._rows(t) == [before[0], ("אחרון-של-דני", "7", "טרקטור", "דני"), before[2]]
+        assert _state(self.PHONE) == "IDLE"
+        assert any(e["action"] == "edit" and e["user"] == "דני" for e in read_audit_log(t))
+        extract.assert_not_called()
+
+    def test_button_opens_the_entry_and_several_fields_can_be_changed(self, mock_gsheet):
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        assert "מה לתקן" in self._say("✏️ תקן אחרון", "cmd:fix")
+        self._say("שנה לקוח לאבי")
+        yes, _ = _yes_no(self._say("שנה שעות ל-5"))
+        self._say("✅ שמור", yes)
+        assert self._rows(t)[1] == ("אבי", "5", "טרקטור", "דני")
+        assert len(self._rows(t)) == 3
+
+    def test_declining_leaves_the_entry_as_it_was(self, mock_gsheet):
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        before = self._rows(t)
+        self._say("שנה שעות ל-7")
+        assert "נשארה כמו שהייתה" in self._say("לא")
+        assert self._rows(t) == before
+
+    @pytest.mark.parametrize("command", ["שנה ל7 שעות", "שנה ל-7 שעות", "תקן ל 7 שעות"])
+    def test_value_before_field(self, mock_gsheet, command):
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        self._say(command)
+        self._say("כן")
+        assert self._rows(t)[1][1] == "7"
+
+    @pytest.mark.parametrize("command", [
+        "שנה לקוח לאבי, שנה שעות ל-7", "שנה לקוח לאבי ושנה שעות ל-7",
+        "שנה לקוח לאבי\nתקן שעות ל-7", "שנה לקוח לאבי, ושנה שעות ל-7",
+    ])
+    def test_several_edits_in_one_message(self, mock_gsheet, command):
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        self._say(command)
+        self._say("כן")
+        assert self._rows(t)[1][:2] == ("אבי", "7")
+
+    def test_one_bad_edit_in_a_message_changes_nothing(self, mock_gsheet):
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        assert "מספר גדול" in self._say("שנה לקוח לאבי, שנה שעות ל-אפס")
+        assert "לא היה שינוי" in self._say("כן")
+        assert self._rows(t)[1][:2] == ("אחרון-של-דני", "3")
+
+    def test_a_comma_inside_a_value_is_kept(self, mock_gsheet):
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        assert "בוצי, רטוב" in self._say("שנה הערות לבוצי, רטוב")
+
+    def test_unreadable_edit_explains_and_waits(self, mock_gsheet):
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        reply = self._say("שנה משהו")
+        assert "איזה שדה" in reply
+        assert _state(self.PHONE) == "CONFIRM"
+
+    def test_entry_deleted_in_the_meantime(self, mock_gsheet):
+        from gadash.db import delete_work_entry, load_work_entries
+        t = mock_gsheet.tenant_id
+        self._setup(t)
+        self._say("שנה שעות ל-7")
+        delete_work_entry(t, int(load_work_entries(t).iloc[1]["_row_id"]))
+        assert "כבר לא קיימת" in self._say("כן")
+        assert len(self._rows(t)) == 2
+
+    def test_nothing_to_fix(self, mock_gsheet):
+        from gadash.workers import _add_worker, _link_worker_whatsapp
+        _add_worker(mock_gsheet.tenant_id, "דני", "pw12345")
+        _link_worker_whatsapp(mock_gsheet.tenant_id, "דני", self.PHONE)
+        assert "אין לך רשומות" in self._say("תקן אחרון")
+        assert _state(self.PHONE) == "IDLE"

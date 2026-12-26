@@ -32,7 +32,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from gadash import ai_extract
 from gadash.auth import get_tenant_id_by_slug
-from gadash.db import delete_work_entry_by, last_work_entry_by, log_audit, recent_work_entries_by
+from gadash.db import delete_work_entry_by, last_work_entry_by, log_audit, recent_work_entries_by, update_work_entry_by
 from gadash.models import VALID_TASKS, WorkEntry
 from gadash.models_db import WhatsAppProcessedMessage, WhatsAppSession, db
 from gadash.service import create_entry
@@ -196,13 +196,9 @@ HELP_MESSAGE = (
     "*דיווח:* שלח הודעה או הקלטה עם לקוח, עבודה, חלקה ושעות, למשל:\n"
     "_ריססתי אתמול אצל משה כהן בחלקה הצפונית 4 שעות_\n\n"
     "*לפני שמירה:* *כן* לשמירה, *לא* לביטול, או תיקון: *שנה שעות ל-5*.\n"
-    "*אחרי שמירה:* *מחק אחרון* מוחק את הדיווח האחרון שלך.\n"
+    "*אחרי שמירה:* *תקן אחרון* (או ישר *שנה שעות ל-5*) מתקן את הדיווח האחרון שלך, "
+    "ו-*מחק אחרון* מוחק אותו.\n"
     "*היסטוריה:* *הדיווחים האחרונים שלי*."
-)
-
-EDIT_AFTER_SAVE_MESSAGE = (
-    "אין כרגע דיווח שממתין לאישור, ודיווח שכבר נשמר אי אפשר לתקן כאן.\n"
-    "אם זה הדיווח האחרון שלך: שלח *מחק אחרון*, ואז שלח אותו מחדש עם הפרטים הנכונים."
 )
 
 _HELP_COMMANDS = {"עזרה", "help", "?"}
@@ -210,8 +206,11 @@ _RECENT_COMMANDS = {"הדיווחים האחרונים שלי", "הדיווחי�
 RECENT_LIMIT = 5
 
 # Buttons that are safe to press at any time (deleting still asks first).
-_COMMAND_BUTTONS = {"cmd:recent": "הדיווחים האחרונים שלי", "cmd:delete": "מחק אחרון"}
-_AFTER_SAVE_BUTTONS = (("cmd:recent", "📋 האחרונים שלי"), ("cmd:delete", "🗑️ מחק אחרון"))
+_COMMAND_BUTTONS = {"cmd:recent": "הדיווחים האחרונים שלי", "cmd:delete": "מחק אחרון",
+                    "cmd:fix": "תקן אחרון"}
+_AFTER_SAVE_BUTTONS = (("cmd:fix", "✏️ תקן אחרון"), ("cmd:recent", "📋 האחרונים שלי"),
+                       ("cmd:delete", "🗑️ מחק אחרון"))
+_FIX_LAST_COMMANDS = {"תקן אחרון", "תקן את האחרון", "שנה אחרון", "שנה את האחרון"}
 _STALE_BUTTON_MESSAGE = "הכפתור הזה כבר לא בתוקף."
 
 
@@ -316,8 +315,10 @@ def _dispatch(phone: str, session: dict, text: str, audio_bytes: bytes | None) -
         return _step_confirm_delete(session, text)
     if _is_delete_last_command(text):
         return _step_delete_last(session)
+    if " ".join(text.rstrip(".!?").split()) in _FIX_LAST_COMMANDS:
+        return _step_fix_last(session, text)
     if text.split()[:1] and text.split()[0] in _EDIT_VERBS:
-        return EDIT_AFTER_SAVE_MESSAGE  # nothing pending, so not a new report
+        return _step_fix_last(session, text)  # nothing pending: about the saved one
     return _step_report(session, text, audio_bytes)
 
 
@@ -499,17 +500,37 @@ def _validated_edit(key: str, value: str) -> tuple[str | None, str | None]:
     return value, None
 
 
+# Where one message holds several edits: before another "שנה"/"תקן" that follows
+# a comma, a new line or "ו". A comma inside a value (a note, say) stays put.
+_NEXT_EDIT = re.compile(r"(?:\s*[,;\n]\s*ו?|\s+ו)(?=(?:שנה|תקן)\s)")
+
+
 def _step_edit(session: dict, text: str) -> str | None:
-    """Apply a "שנה <שדה> ל<ערך>" correction to the pending report. None if
-    `text` isn't an edit command at all."""
-    tokens = text.split()
-    if not tokens or tokens[0] not in _EDIT_VERBS:
-        return None
+    """Apply one or more "שנה <שדה> ל<ערך>" corrections to the pending report,
+    all of them or — if any is unreadable — none. None if `text` isn't an edit
+    command at all."""
+    fields = dict(session["pending_fields"])
+    for part in _NEXT_EDIT.split(text.strip()):
+        tokens = part.split()
+        if not tokens or tokens[0] not in _EDIT_VERBS:
+            return None
+        error = _apply_edit(fields, tokens)
+        if error:
+            return error
+    session["pending_fields"] = fields
+    return _confirm_prompt(fields, intro="✏️ עודכן.\n\n")
+
+
+def _apply_edit(fields: dict, tokens: list) -> str | None:
+    """Apply one correction to `fields`. Returns an error message, or None."""
     rest = tokens[1:]
     if len(rest) > 1 and rest[0] == "שם":  # "שנה שם לקוח ל…"
         rest = rest[1:]
+    # "שנה ל-7 שעות": the new value first and the field last.
+    if (len(rest) > 1 and rest[0] not in _FIELD_BY_LABEL and rest[0].startswith("ל")
+            and rest[-1] in _FIELD_BY_LABEL):
+        rest = [rest[-1], *rest[:-1]]
     label, raw_value = (rest[0].rstrip(":") if rest else ""), " ".join(rest[1:])  # "שעות: 7"
-    fields = session["pending_fields"]
     key = _FIELD_BY_LABEL.get(label)
     if key is None:
         return ("לא הבנתי איזה שדה לשנות. השדות: " + ", ".join(_FIELD_BY_LABEL) +
@@ -521,7 +542,7 @@ def _step_edit(session: dict, text: str) -> str | None:
     if error:
         return error
     fields[key] = new_value
-    return _confirm_prompt(fields, intro="✏️ עודכן.\n\n")
+    return None
 
 
 def _step_confirm(session: dict, text: str) -> str:
@@ -529,7 +550,13 @@ def _step_confirm(session: dict, text: str) -> str:
     if _is_yes(text):
         tenant_id, worker_name = session["tenant_id"], session["worker_name"]
         session.pop("pending_fields", None)
+        row_id = session.pop("edit_row_id", None)
+        original = session.pop("edit_original", None)
         session["state"] = "IDLE"
+        if row_id is not None:
+            if fields == original:
+                return "לא היה שינוי, הרשומה נשארה כמו שהייתה."
+            return _save_fix(tenant_id, row_id, worker_name, fields)
         try:
             entry = WorkEntry.from_bot(fields, worker_name)
             create_entry(tenant_id, entry, worker_name)
@@ -541,12 +568,52 @@ def _step_confirm(session: dict, text: str) -> str:
     if _is_no(text):
         session.pop("pending_fields", None)
         session["state"] = "IDLE"
+        if session.pop("edit_row_id", None) is not None:
+            return "בוטל. הרשומה נשארה כמו שהייתה."
         return "בוטל."
-    before = dict(fields)
     edited = _step_edit(session, text)
     if edited is not None:
-        return _confirm_reply(session, edited) if fields != before else edited
+        # A successful edit replaces the pending dict; an error leaves it.
+        changed = session["pending_fields"] is not fields
+        return _confirm_reply(session, edited) if changed else edited
     return _confirm_reply(session, "שלח *כן* לשמירה, *לא* לביטול, או *שנה* ושדה לתיקון.")
+
+
+def _step_fix_last(session: dict, text: str) -> str:
+    """Reopen the worker's own most recent entry for correction. `text` is
+    either a "fix the last one" command or already a "שנה <שדה> ל<ערך>" edit.
+    Nothing changes in the database until the worker confirms."""
+    last = last_work_entry_by(session["tenant_id"], session["worker_name"])
+    if last is None:
+        return "אין לך רשומות לתקן."
+    session["pending_fields"] = {key: last[key] for key in FIELD_DISPLAY}
+    session["edit_original"] = dict(session["pending_fields"])
+    session["edit_row_id"] = last["_row_id"]
+    session["state"] = "CONFIRM"
+    session.pop("token", None)
+    if " ".join(text.rstrip(".!?").split()) in _FIX_LAST_COMMANDS:
+        return _confirm_reply(session, (
+            f"✏️ הדיווח האחרון שלך:\n\n{_format_summary(last)}\n\n"
+            "מה לתקן? למשל: *שנה שעות ל-5*.\nבסיום שלח *כן* לשמירה, או *לא* לביטול."))
+    before = dict(session["pending_fields"])
+    reply = _step_edit(session, text)
+    if session["pending_fields"] != before:
+        return _confirm_reply(session, "✏️ תיקון לדיווח האחרון שלך, עוד לא נשמר.\n\n"
+                                       + reply.removeprefix("✏️ עודכן.\n\n"))
+    return _confirm_reply(session, f"{reply}\n\nלביטול התיקון שלח *לא*.")
+
+
+def _save_fix(tenant_id: int, row_id: int, worker_name: str, fields: dict) -> str:
+    try:
+        entry = WorkEntry.from_bot(fields, worker_name)
+        if not update_work_entry_by(tenant_id, row_id, worker_name, entry):
+            return "הרשומה כבר לא קיימת."
+    except ValueError as e:
+        return f"❌ שגיאת אימות: {e}"
+    except Exception as e:
+        return f"❌ שגיאה בשמירה: {e}"
+    log_audit(tenant_id, "edit", worker_name, f"row {row_id}: {entry.client} | {entry.date}")
+    return Reply("✅ הרשומה עודכנה.", _AFTER_SAVE_BUTTONS)
 
 
 _DELETE_LAST_COMMANDS = {"מחק אחרון", "מחק את האחרון"}

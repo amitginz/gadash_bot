@@ -135,6 +135,19 @@ def recent_work_entries_by(tenant_id: int, entered_by: str, limit: int) -> list:
              "שם חלקה": r.field_name or "", "שעות": r.hours or ""} for r in rows]
 
 
+def update_work_entry_by(tenant_id: int, row_id: int, entered_by: str, entry: WorkEntry) -> bool:
+    """Overwrite one entry only if `entered_by` created it, leaving who entered
+    it as it was. False if there was nothing to update (gone, or not theirs)."""
+    updated = (WorkEntryRow.query.filter_by(tenant_id=tenant_id, id=row_id)
+               .filter(_entered_by_matches(entered_by))
+               .update({"client": entry.client, "date": entry.date, "task": entry.task,
+                        "field_name": entry.field_name, "crop": entry.crop, "amount": entry.amount,
+                        "hours": entry.hours, "tool": entry.tool, "operator": entry.operator,
+                        "notes": entry.notes}, synchronize_session=False))
+    db.session.commit()
+    return updated > 0
+
+
 def delete_work_entry_by(tenant_id: int, row_id: int, entered_by: str) -> bool:
     """Delete one entry only if `entered_by` created it. Unlike
     delete_work_entry, the ownership check is part of the DELETE itself, so a
