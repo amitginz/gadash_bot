@@ -478,7 +478,7 @@ class TestWebhookRouteSignature:
         body = self._payload()
         resp = self._post(body, _sign(body, "s3cret"))
         assert resp.status_code == 200
-        spies[0].assert_called_once_with("972500000099", "היי", None)
+        spies[0].assert_called_once_with("972500000099", "היי", None, None)
         spies[1].assert_called_once_with("972500000099", "reply")
 
 
@@ -931,3 +931,111 @@ class TestHelpAndEditAfterSave:
         assert whatsapp.handle_message(self.PHONE, command, None) == whatsapp.EDIT_AFTER_SAVE_MESSAGE
         assert _state(self.PHONE) == "IDLE"
         extract.assert_not_called()
+
+
+def _yes_no(reply):
+    (yes, _), (no, _) = reply.buttons
+    return yes, no
+
+
+class TestButtons:
+
+    def test_confirmation_offers_save_and_cancel_within_whatsapp_limits(self, mock_gsheet, monkeypatch):
+        phone = _start_pending_report(mock_gsheet, monkeypatch)
+        reply = whatsapp.handle_message(phone, "אולי", None)
+        assert [t for _, t in reply.buttons] == ["✅ שמור", "❌ בטל"]
+        assert all(len(t) <= 20 for _, t in reply.buttons)
+
+    def test_save_button_saves(self, mock_gsheet, monkeypatch):
+        from gadash.db import load_work_entries
+        phone = _start_pending_report(mock_gsheet, monkeypatch)
+        yes, _ = _yes_no(whatsapp.handle_message(phone, "שנה שעות ל-5", None))
+        reply = whatsapp.handle_message(phone, "✅ שמור", None, yes)
+        assert "נשמר" in reply
+        assert [i for i, _ in reply.buttons] == ["cmd:recent", "cmd:delete"]
+        assert list(load_work_entries(mock_gsheet.tenant_id)["שעות"]) == ["5"]
+
+    def test_old_save_button_cannot_confirm_a_later_deletion(self, mock_gsheet, monkeypatch):
+        from gadash.db import load_work_entries
+        phone = _start_pending_report(mock_gsheet, monkeypatch)
+        old_yes, _ = _yes_no(whatsapp.handle_message(phone, "אולי", None))
+        whatsapp.handle_message(phone, "כן", None)
+        whatsapp.handle_message(phone, "מחק אחרון", None)
+
+        assert "לא בתוקף" in whatsapp.handle_message(phone, "✅ שמור", None, old_yes)
+        assert _state(phone) == "CONFIRM_DELETE"
+        assert len(load_work_entries(mock_gsheet.tenant_id)) == 1
+
+    def test_button_with_nothing_pending_is_not_read_as_a_report(self, mock_gsheet, monkeypatch):
+        extract = MagicMock()
+        monkeypatch.setattr("gadash.ai_extract.extract_fields_from_text", extract)
+        assert "לא בתוקף" in whatsapp.handle_message("972500000080", "✅ שמור", None, "yes:abcd")
+        assert whatsapp._load_session("972500000080") is None
+        extract.assert_not_called()
+
+    def test_button_press_is_parsed_from_the_webhook(self):
+        payload = {"entry": [{"changes": [{"value": {"messages": [
+            {"from": "972501234567", "id": "wamid.b", "type": "interactive",
+             "interactive": {"type": "button_reply", "button_reply": {"id": "yes:ab", "title": "✅ שמור"}}}
+        ]}}]}]}
+        assert whatsapp.parse_incoming(payload) == [
+            {"phone": "972501234567", "text": "✅ שמור", "audio_id": None,
+             "id": "wamid.b", "button_id": "yes:ab"}
+        ]
+
+    @pytest.mark.parametrize("status, expected_types", [
+        (None,                  ["interactive"]),
+        (RuntimeError("400"),   ["interactive", "text"]),
+    ])
+    def test_falls_back_to_plain_text_if_buttons_are_rejected(self, monkeypatch, status, expected_types):
+        monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "pnid")
+        monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "tok")
+        first = MagicMock()
+        first.raise_for_status.side_effect = status
+        post = MagicMock(side_effect=[first, MagicMock()])
+        monkeypatch.setattr("gadash.whatsapp.requests.post", post)
+
+        whatsapp.send_text_message("972501234567", whatsapp.Reply("שלום", (("cmd:recent", "א"),)))
+
+        assert [c.kwargs["json"]["type"] for c in post.call_args_list] == expected_types
+
+    def test_a_reply_too_long_for_buttons_goes_as_text(self):
+        long = whatsapp.Reply("א" * 1025, (("cmd:recent", "א"),))
+        assert [p["type"] for p in whatsapp._message_payloads("1", long)] == ["text"]
+
+
+class TestRecentReports:
+
+    PHONE = "972500000081"
+
+    def _worker(self, tenant_id):
+        from gadash.workers import _add_worker, _link_worker_whatsapp
+        _add_worker(tenant_id, "דני", "pw12345")
+        _link_worker_whatsapp(tenant_id, "דני", self.PHONE)
+
+    def _entry(self, tenant_id, client, by):
+        from gadash.db import append_work_entry
+        append_work_entry(tenant_id, WorkEntry(client=client, date="2026-10-20", task="חריש",
+                                               hours="3", entered_by=by))
+
+    def test_shows_own_last_five_newest_first(self, mock_gsheet):
+        self._worker(mock_gsheet.tenant_id)
+        for n in range(1, 8):
+            self._entry(mock_gsheet.tenant_id, f"לקוח{n}", "דני")
+        self._entry(mock_gsheet.tenant_id, "של-אורי", "אורי")
+
+        reply = whatsapp.handle_message(self.PHONE, "הדיווחים האחרונים שלי", None)
+
+        assert [n for n in range(1, 8) if f"לקוח{n} " in reply] == [3, 4, 5, 6, 7]
+        assert reply.index("לקוח7") < reply.index("לקוח3")
+        assert "של-אורי" not in reply
+        assert "20/10/2026" in reply
+
+    def test_no_entries_yet(self, mock_gsheet):
+        self._worker(mock_gsheet.tenant_id)
+        assert "אין לך דיווחים" in whatsapp.handle_message(self.PHONE, "x", None, "cmd:recent")
+
+    def test_keeps_a_pending_report_open(self, mock_gsheet, monkeypatch):
+        phone = _start_pending_report(mock_gsheet, monkeypatch)
+        whatsapp.handle_message(phone, "הדיווחים שלי", None)
+        assert _state(phone) == "CONFIRM"

@@ -674,7 +674,7 @@ def whatsapp_webhook():
                 _logger.warning("[WhatsApp] media download failed: %s", e)
                 whatsapp.send_text_message(msg["phone"], "❌ לא הצלחתי להוריד את ההקלטה. נסה שוב.")
                 continue
-        reply = whatsapp.handle_message(msg["phone"], msg["text"], audio_bytes)
+        reply = whatsapp.handle_message(msg["phone"], msg["text"], audio_bytes, msg.get("button_id"))
         whatsapp.send_text_message(msg["phone"], reply)
     return "ok"
 

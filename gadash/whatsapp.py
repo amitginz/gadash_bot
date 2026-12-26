@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import secrets
 from datetime import date, datetime, timedelta, timezone
 
 import requests
@@ -31,7 +32,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from gadash import ai_extract
 from gadash.auth import get_tenant_id_by_slug
-from gadash.db import delete_work_entry_by, last_work_entry_by, log_audit
+from gadash.db import delete_work_entry_by, last_work_entry_by, log_audit, recent_work_entries_by
 from gadash.models import VALID_TASKS, WorkEntry
 from gadash.models_db import WhatsAppProcessedMessage, WhatsAppSession, db
 from gadash.service import create_entry
@@ -72,18 +73,50 @@ def is_configured() -> bool:
     return bool(os.environ.get("WHATSAPP_PHONE_NUMBER_ID") and os.environ.get("WHATSAPP_ACCESS_TOKEN"))
 
 
+# Cloud API limit for the body of an interactive (button) message.
+_BUTTON_BODY_LIMIT = 1024
+
+
+class Reply(str):
+    """A reply text that may carry quick-reply buttons as (id, title) pairs, at
+    most 3 with titles of up to 20 characters. Every button also has a typed
+    equivalent in the text, so sending the text alone still works."""
+
+    def __new__(cls, text: str, buttons: tuple = ()):
+        reply = super().__new__(cls, text)
+        reply.buttons = tuple(buttons)
+        return reply
+
+
+def _message_payloads(to: str, body: str) -> list:
+    """What to try sending, best first: buttons if the reply has them and fits,
+    then plain text."""
+    base = {"messaging_product": "whatsapp", "to": to}
+    payloads = [{**base, "type": "text", "text": {"body": str(body)}}]
+    buttons = getattr(body, "buttons", ())
+    if buttons and len(body) <= _BUTTON_BODY_LIMIT:
+        payloads.insert(0, {**base, "type": "interactive", "interactive": {
+            "type": "button",
+            "body": {"text": str(body)},
+            "action": {"buttons": [{"type": "reply", "reply": {"id": i, "title": t}}
+                                   for i, t in buttons]},
+        }})
+    return payloads
+
+
 def send_text_message(to: str, body: str):
     if not is_configured():
         _logger.warning("[WhatsApp] not configured — would have sent to %s: %s", to, body)
         return
     url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{os.environ['WHATSAPP_PHONE_NUMBER_ID']}/messages"
     headers = {"Authorization": f"Bearer {os.environ['WHATSAPP_ACCESS_TOKEN']}"}
-    payload = {"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": body}}
-    try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=10)
-        resp.raise_for_status()
-    except Exception as e:
-        _logger.error("[WhatsApp] send to %s failed: %s", to, e)
+    for payload in _message_payloads(to, body):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=10)
+            resp.raise_for_status()
+            return
+        except Exception as e:
+            _logger.error("[WhatsApp] send of %s message to %s failed: %s", payload["type"], to, e)
 
 
 def download_media(media_id: str) -> bytes:
@@ -100,7 +133,8 @@ def download_media(media_id: str) -> bytes:
 
 def parse_incoming(payload: dict) -> list:
     """Pulls {"phone", "text", "audio_id", "id"} out of a Meta webhook POST body —
-    one entry per text/audio message found. Silently ignores delivery/read
+    one entry per text/audio message or button press (which also has
+    "button_id") found. Silently ignores delivery/read
     status-update payloads (no "messages" key) and other message types
     (images, locations, ...) this flow doesn't handle."""
     out = []
@@ -113,6 +147,11 @@ def parse_incoming(payload: dict) -> list:
                 if msg.get("type") == "text":
                     out.append({"phone": phone, "text": msg.get("text", {}).get("body", ""),
                                 "audio_id": None, "id": msg.get("id")})
+                elif msg.get("type") == "interactive":
+                    pressed = msg.get("interactive", {}).get("button_reply")
+                    if pressed:
+                        out.append({"phone": phone, "text": pressed.get("title", ""), "audio_id": None,
+                                    "id": msg.get("id"), "button_id": pressed.get("id", "")})
                 elif msg.get("type") == "audio":
                     out.append({"phone": phone, "text": None,
                                 "audio_id": msg.get("audio", {}).get("id"), "id": msg.get("id")})
@@ -157,7 +196,8 @@ HELP_MESSAGE = (
     "*דיווח:* שלח הודעה או הקלטה עם לקוח, עבודה, חלקה ושעות, למשל:\n"
     "_ריססתי אתמול אצל משה כהן בחלקה הצפונית 4 שעות_\n\n"
     "*לפני שמירה:* *כן* לשמירה, *לא* לביטול, או תיקון: *שנה שעות ל-5*.\n"
-    "*אחרי שמירה:* *מחק אחרון* מוחק את הדיווח האחרון שלך."
+    "*אחרי שמירה:* *מחק אחרון* מוחק את הדיווח האחרון שלך.\n"
+    "*היסטוריה:* *הדיווחים האחרונים שלי*."
 )
 
 EDIT_AFTER_SAVE_MESSAGE = (
@@ -166,6 +206,20 @@ EDIT_AFTER_SAVE_MESSAGE = (
 )
 
 _HELP_COMMANDS = {"עזרה", "help", "?"}
+_RECENT_COMMANDS = {"הדיווחים האחרונים שלי", "הדיווחים שלי", "דיווחים אחרונים"}
+RECENT_LIMIT = 5
+
+# Buttons that are safe to press at any time (deleting still asks first).
+_COMMAND_BUTTONS = {"cmd:recent": "הדיווחים האחרונים שלי", "cmd:delete": "מחק אחרון"}
+_AFTER_SAVE_BUTTONS = (("cmd:recent", "📋 האחרונים שלי"), ("cmd:delete", "🗑️ מחק אחרון"))
+_STALE_BUTTON_MESSAGE = "הכפתור הזה כבר לא בתוקף."
+
+
+def _answer_buttons(session: dict, yes_title: str, no_title: str) -> tuple:
+    """Yes/no buttons tied to the confirmation now pending, so that a button
+    left higher up in the chat can't answer a later question."""
+    token = session.setdefault("token", secrets.token_hex(4))
+    return ((f"yes:{token}", yes_title), (f"no:{token}", no_title))
 
 # (emoji, friendly label) per ai_extract field, for the pre-save summary —
 # keeps the raw internal Hebrew keys off the screen and makes each line easy
@@ -221,9 +275,18 @@ def _save_session(phone: str, session: dict) -> None:
     db.session.commit()
 
 
-def handle_message(phone: str, text: str | None, audio_bytes: bytes | None) -> str:
-    """Returns the reply text for the caller to send back to `phone`."""
+def handle_message(phone: str, text: str | None, audio_bytes: bytes | None,
+                   button_id: str | None = None) -> str:
+    """Returns the reply for the caller to send back to `phone`. `button_id`
+    is set when the message is a press on one of our buttons."""
     session = _load_session(phone)
+    if button_id in _COMMAND_BUTTONS:
+        text = _COMMAND_BUTTONS[button_id]
+    elif button_id is not None:
+        answer, _, token = button_id.partition(":")
+        if answer not in ("yes", "no") or session is None or session.get("token") != token:
+            return _STALE_BUTTON_MESSAGE
+        text = "כן" if answer == "yes" else "לא"
     if session is None:
         worker = _get_worker_by_whatsapp_number(phone)
         if not worker:
@@ -245,6 +308,8 @@ def _dispatch(phone: str, session: dict, text: str, audio_bytes: bytes | None) -
         return _step_register_password(phone, session, text)
     if _normalize_answer(text) in _HELP_COMMANDS:
         return HELP_MESSAGE  # any pending confirmation stays open
+    if " ".join(text.rstrip(".!?").split()) in _RECENT_COMMANDS:
+        return _recent_reports(session)  # likewise
     if state == "CONFIRM":
         return _step_confirm(session, text)
     if state == "CONFIRM_DELETE":
@@ -317,7 +382,25 @@ def _step_report(session: dict, text: str, audio_bytes: bytes | None) -> str:
 
     session["pending_fields"] = fields
     session["state"] = "CONFIRM"
-    return _confirm_prompt(fields)
+    session.pop("token", None)
+    return _confirm_reply(session, _confirm_prompt(fields))
+
+
+def _confirm_reply(session: dict, text: str) -> Reply:
+    return Reply(text, _answer_buttons(session, "✅ שמור", "❌ בטל"))
+
+
+def _recent_reports(session: dict) -> str:
+    entries = recent_work_entries_by(session["tenant_id"], session["worker_name"], RECENT_LIMIT)
+    if not entries:
+        return "עדיין אין לך דיווחים."
+    lines = []
+    for e in entries:
+        day = "/".join(reversed(e["תאריך"].split("-")))
+        parts = [day, e["שם לקוח"], e["עבודה"], e["שם חלקה"],
+                 f"{e['שעות']} שעות" if e["שעות"] else ""]
+        lines.append("• " + " | ".join(p for p in parts if p))
+    return "📋 *הדיווחים האחרונים שלך:*\n\n" + "\n".join(lines)
 
 
 def _confirm_prompt(fields: dict, intro: str = "") -> str:
@@ -450,7 +533,7 @@ def _step_confirm(session: dict, text: str) -> str:
         try:
             entry = WorkEntry.from_bot(fields, worker_name)
             create_entry(tenant_id, entry, worker_name)
-            return "✅ נשמר בהצלחה!\nטעית? שלח *מחק אחרון*."
+            return Reply("✅ נשמר בהצלחה!\nטעית? שלח *מחק אחרון*.", _AFTER_SAVE_BUTTONS)
         except ValueError as e:
             return f"❌ שגיאת אימות: {e}"
         except Exception as e:
@@ -459,10 +542,11 @@ def _step_confirm(session: dict, text: str) -> str:
         session.pop("pending_fields", None)
         session["state"] = "IDLE"
         return "בוטל."
+    before = dict(fields)
     edited = _step_edit(session, text)
     if edited is not None:
-        return edited
-    return "שלח *כן* לשמירה, *לא* לביטול, או *שנה* ושדה לתיקון."
+        return _confirm_reply(session, edited) if fields != before else edited
+    return _confirm_reply(session, "שלח *כן* לשמירה, *לא* לביטול, או *שנה* ושדה לתיקון.")
 
 
 _DELETE_LAST_COMMANDS = {"מחק אחרון", "מחק את האחרון"}
@@ -482,9 +566,11 @@ def _step_delete_last(session: dict) -> str:
     session["delete_row_id"] = last["_row_id"]
     session["delete_detail"] = f"{last['שם לקוח']} | {last['תאריך']} | {last['עבודה']}"
     session["state"] = "CONFIRM_DELETE"
-    return (
+    session.pop("token", None)
+    return Reply(
         f"🗑️ למחוק את הרשומה האחרונה שלך?\n\n{_format_summary(last)}\n\n"
-        "שלח *כן* למחיקה או *לא* לביטול."
+        "שלח *כן* למחיקה או *לא* לביטול.",
+        _answer_buttons(session, "🗑️ מחק", "השאר"),
     )
 
 
@@ -503,4 +589,4 @@ def _step_confirm_delete(session: dict, text: str) -> str:
         session.pop("delete_detail", None)
         session["state"] = "IDLE"
         return "בוטל. הרשומה נשארה."
-    return "שלח *כן* למחיקה או *לא* לביטול."
+    return Reply("שלח *כן* למחיקה או *לא* לביטול.", _answer_buttons(session, "🗑️ מחק", "השאר"))
