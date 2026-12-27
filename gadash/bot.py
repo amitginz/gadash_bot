@@ -34,7 +34,7 @@ WEB_APP_URL = os.environ.get("WEB_APP_URL", "http://localhost:8080")
  REGISTER_TENANT, REGISTER_NAME, REGISTER_PASSWORD, CONFIRM_UNDO) = range(18)
 
 TASK_CHOICES    = [["חריש", "ריסוס"], ["קציר", "דיסוק"], ["דישון", "השקיה"], ["שתילה", "עישוב"],
-                    ["בציר", "מסיק"], ["גיזום", "הדברה"], ["אחר"]]
+                    ["בציר", "מסיק"], ["קטיף", "גיזום"], ["הדברה", "אחר"]]
 CONFIRM_KEYBOARD = [["כן", "לא"]]
 NOTES_KEYBOARD  = [["ללא הערות"]]
 MENU_KEYBOARD   = [

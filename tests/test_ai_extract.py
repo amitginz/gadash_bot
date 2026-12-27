@@ -138,3 +138,8 @@ def test_voice_report_uses_the_audio_model_and_carries_todays_date(monkeypatch):
     assert model == ai_extract.AUDIO_MODEL
     assert parts[0] == {"mime_type": "audio/ogg", "data": b"ogg-bytes"}
     assert "2026-12-25" in parts[1]
+
+
+def test_fruit_picking_is_a_task_of_its_own():
+    assert ai_extract.match_task("קטיף תפוזים") == "קטיף"
+    assert "קטיף" in ai_extract.EXTRACTION_PROMPT

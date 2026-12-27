@@ -51,7 +51,7 @@ The live site, [gadash-bot.fly.dev](https://gadash-bot.fly.dev/), runs the earli
 
 ### WhatsApp
 - Registration with company code, worker name and password; the number is then linked to the worker
-- Reporting by free text or voice note; 13 task types: plowing (חריש), spraying (ריסוס), harvest (קציר), disking (דיסוק), fertilizing (דישון), irrigation (השקיה), planting (שתילה), weeding (עישוב), grape harvest (בציר), olive harvest (מסיק), pruning (גיזום), pest control (הדברה), other (אחר)
+- Reporting by free text or voice note; 14 task types: plowing (חריש), spraying (ריסוס), harvest (קציר), disking (דיסוק), fertilizing (דישון), irrigation (השקיה), planting (שתילה), weeding (עישוב), grape harvest (בציר), olive harvest (מסיק), fruit picking (קטיף), pruning (גיזום), pest control (הדברה), other (אחר)
 - Summary before saving, single-field correction, natural-language confirm and cancel, and delete-last
 
 ### Telegram
