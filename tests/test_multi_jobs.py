@@ -1,4 +1,6 @@
 """Several jobs described in one WhatsApp message."""
+import pytest
+
 from gadash import ai_extract, whatsapp
 from gadash.db import load_work_entries
 
@@ -67,11 +69,44 @@ def test_cancel_all_keeps_what_was_already_saved(mock_gsheet, monkeypatch):
     assert _state(PHONE) == "IDLE"
 
 
-def test_a_job_without_a_client_is_reported_and_left_out(mock_gsheet, monkeypatch):
+def test_a_missing_client_is_asked_for_and_the_rest_is_kept(mock_gsheet, monkeypatch):
+    t = mock_gsheet.tenant_id
+    _setup(t)
+    reply = _report(monkeypatch, {"שם לקוח": "", "שעות": "5", "שם חלקה": "טוקאן"})
+    assert "מי הלקוח" in reply and "טוקאן" in reply and len(reply.buttons) == 1
+    assert _state(PHONE) == "ASK_CLIENT"
+
+    summary = _say("אצל משה.")
+    assert _pending_fields(PHONE)["שם לקוח"] == "משה"
+    assert _state(PHONE) == "CONFIRM" and len(summary.buttons) >= 2
+    _say("כן")
+
+    row = load_work_entries(t).iloc[0]
+    assert (row["שם לקוח"], row["שם חלקה"], row["שעות"]) == ("משה", "טוקאן", "5")
+
+
+@pytest.mark.parametrize("text", ["כן", "מחק אחרון", "תקן אחרון", "שנה שעות ל-3", "",
+                                  "ריססתי אתמול אצל משה בחלקה הצפונית ארבע שעות"])
+def test_what_is_not_a_name_is_not_taken_as_one(mock_gsheet, monkeypatch, text):
     _setup(mock_gsheet.tenant_id)
-    reply = _report(monkeypatch, {"שם לקוח": "אבי"}, {"שם לקוח": "", "עבודה": "חריש"})
-    assert "לא נכלל: חריש" in reply and "מתוך" not in reply
+    _report(monkeypatch, {"שם לקוח": ""})
+    assert "שם הלקוח" in _say(text)
+    assert _state(PHONE) == "ASK_CLIENT"
+
+
+def test_the_cancel_button_skips_to_the_next_job(mock_gsheet, monkeypatch):
+    _setup(mock_gsheet.tenant_id)
+    reply = _report(monkeypatch, {"שם לקוח": "", "עבודה": "חריש"}, {"שם לקוח": "אבי"})
+    assert "עבודה 1 מתוך 2" in reply
+    after = _say("❌ בטל", reply.buttons[0][0])
+    assert "עבודה 2 מתוך 2" in after
     assert _pending_fields(PHONE)["שם לקוח"] == "אבי"
+
+
+def test_a_message_that_describes_no_work_is_not_queued(mock_gsheet, monkeypatch):
+    _setup(mock_gsheet.tenant_id)
+    assert "לא זיהיתי" in _report(monkeypatch, {"שם לקוח": "", "עבודה": "אחר"})
+    assert _state(PHONE) == "IDLE"
 
 
 def test_no_more_than_the_limit(mock_gsheet, monkeypatch):

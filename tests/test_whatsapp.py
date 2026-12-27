@@ -293,7 +293,7 @@ class TestJobReportFlow:
         blob = fake_model.generate_content.call_args[0][0][0]
         assert blob["data"] == b"fake-audio-bytes"
 
-    def test_no_client_name_stays_idle(self, mock_gsheet, monkeypatch):
+    def test_no_client_name_is_asked_for(self, mock_gsheet, monkeypatch):
         from gadash.workers import _add_worker, _link_worker_whatsapp
 
         _add_worker(mock_gsheet.tenant_id, "דני", "pw12345")
@@ -310,7 +310,7 @@ class TestJobReportFlow:
 
         reply = whatsapp.handle_message("972500000013", "עבדתי היום", None)
         assert "לקוח" in reply
-        assert _state("972500000013") == "IDLE"
+        assert _state("972500000013") == "ASK_CLIENT"
 
     def test_gemini_unavailable_gives_clear_message(self, mock_gsheet, monkeypatch):
         from gadash.workers import _add_worker, _link_worker_whatsapp

@@ -326,6 +326,8 @@ def _dispatch(phone: str, session: dict, text: str, audio_bytes: bytes | None) -
         return HELP_MESSAGE  # any pending confirmation stays open
     if " ".join(text.rstrip(".!?").split()) in _RECENT_COMMANDS:
         return _recent_reports(session)  # likewise
+    if state == "ASK_CLIENT":
+        return _step_ask_client(session, text)
     if state == "CONFIRM":
         return _step_confirm(session, text)
     if state == "CONFIRM_DELETE":
@@ -397,21 +399,25 @@ def _step_report(session: dict, text: str, audio_bytes: bytes | None) -> str:
         _logger.warning("[WhatsApp] extraction failed: %s", e)
         return "❌ לא הצלחתי לנתח את ההודעה. נסה שוב."
 
-    named = [job for job in jobs if job["שם לקוח"]]
-    if not named:
+    jobs = [job for job in jobs if _describes_work(job)]
+    if not jobs:
         return "לא זיהיתי שם לקוח בהודעה. נסה שוב ותזכיר את שם הלקוח."
 
-    session["queue"] = named[:MAX_JOBS]
+    session["queue"] = jobs[:MAX_JOBS]
     session["job_total"] = len(session["queue"])
     notes = []
-    if len(named) > 1:
-        notes.append(f"📑 זיהיתי {len(named)} עבודות. נאשר אותן אחת אחת.")
-    if len(named) > MAX_JOBS:
+    if len(jobs) > 1:
+        notes.append(f"📑 זיהיתי {len(jobs)} עבודות. נאשר אותן אחת אחת.")
+    if len(jobs) > MAX_JOBS:
         notes.append(f"אפשר עד {MAX_JOBS} בהודעה אחת, שלח את השאר אחר כך.")
-    for job in jobs:
-        if not job["שם לקוח"]:
-            notes.append(f"⚠️ בלי שם לקוח ולכן לא נכלל: {job['עבודה']}. שלח אותה שוב עם שם הלקוח.")
     return _next_job(session, "\n".join(notes))
+
+
+def _describes_work(job: dict) -> bool:
+    """Whether there is enough here to be worth asking about. A greeting comes
+    back from the model as an empty job of type "אחר"."""
+    return (bool(job["שם לקוח"]) or job["עבודה"] != "אחר"
+            or any(job.get(k) for k in ("שם חלקה", "גידול", "כמות", "שעות")))
 
 
 def _next_job(session: dict, before: str = "") -> Reply:
@@ -422,11 +428,50 @@ def _next_job(session: dict, before: str = "") -> Reply:
     session["pending_fields"] = fields
     session["state"] = "CONFIRM"
     session.pop("token", None)  # the previous job's buttons must not answer this one
-    total = session["job_total"]
+    total = session.get("job_total", 1)
     intro = f"{before}\n\n" if before else ""
     if total > 1:
         intro += f"*עבודה {total - len(queue)} מתוך {total}* (לביטול כל הנותרות: *בטל הכל*)\n\n"
+    if not fields["שם לקוח"]:
+        return _ask_client(session, intro)
     return _confirm_reply(session, _confirm_prompt(fields, intro=intro))
+
+
+def _ask_client(session: dict, intro: str = "") -> Reply:
+    """Keep what was understood and ask only for the missing client."""
+    session["state"] = "ASK_CLIENT"
+    cancel = _answer_buttons(session, "", "❌ בטל")[1]
+    return Reply(
+        f"{intro}{_format_summary(session['pending_fields'])}\n\n"
+        "❓ *מי הלקוח?* כתוב את השם, או *לא* לביטול.",
+        (cancel,),
+    )
+
+
+def _step_ask_client(session: dict, text: str) -> str:
+    if _normalize_answer(text) == _CANCEL_ALL and session.get("queue"):
+        return _cancel_all(session)
+    if _is_no(text):
+        session.pop("pending_fields", None)
+        session["state"] = "IDLE"
+        return _next_job(session, "בוטל.") if session.get("queue") else "בוטל."
+    words = " ".join(text.rstrip(".!?").split())
+    name = words.removeprefix("שנה לקוח ל").removeprefix("אצל ").strip()
+    # A command, a "yes" or a whole sentence is not somebody's name.
+    if (not name or len(name) > 40 or _is_yes(name) or _is_delete_last_command(words)
+            or words in _FIX_LAST_COMMANDS or name.split()[0] in _EDIT_VERBS):
+        return _ask_client(session, "כדי להמשיך אני צריך רק את שם הלקוח.\n\n")
+    fields = session.pop("pending_fields")
+    fields["שם לקוח"] = name
+    session.setdefault("queue", []).insert(0, fields)
+    return _next_job(session)
+
+
+def _cancel_all(session: dict) -> str:
+    count = len(session.pop("queue")) + 1
+    session.pop("pending_fields", None)
+    session["state"] = "IDLE"
+    return f"בוטלו {count} העבודות שנותרו."
 
 
 # Fields matched against existing names, with the word a worker types for each.
@@ -621,10 +666,7 @@ def _apply_edit(fields: dict, tokens: list) -> str | None:
 def _step_confirm(session: dict, text: str) -> str:
     fields = session.get("pending_fields", {})
     if _normalize_answer(text) == _CANCEL_ALL and session.get("queue"):
-        count = len(session.pop("queue")) + 1
-        session.pop("pending_fields", None)
-        session["state"] = "IDLE"
-        return f"בוטלו {count} העבודות שנותרו."
+        return _cancel_all(session)
     if _is_yes(text):
         tenant_id, worker_name = session["tenant_id"], session["worker_name"]
         session.pop("pending_fields", None)
