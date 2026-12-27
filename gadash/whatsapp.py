@@ -276,6 +276,16 @@ def _save_session(phone: str, session: dict) -> None:
     db.session.commit()
 
 
+TRANSCRIBING_MESSAGE = "🎤 קיבלתי את ההקלטה, מפענח… זה יכול לקחת עד דקה."
+
+
+def expects_report(phone: str) -> bool:
+    """Whether a voice note from `phone` would be read as a new report: a
+    registered worker with nothing pending, and the model configured."""
+    return (ai_extract.is_available() and _load_session(phone) is None
+            and _get_worker_by_whatsapp_number(phone) is not None)
+
+
 def handle_message(phone: str, text: str | None, audio_bytes: bytes | None,
                    button_id: str | None = None) -> str:
     """Returns the reply for the caller to send back to `phone`. `button_id`

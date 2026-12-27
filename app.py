@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import logging
 import math
 import os
@@ -31,7 +32,7 @@ except ImportError:
     _genai = None
 
 import gadash.bot as _bot_module
-from gadash import whatsapp
+from gadash import background, whatsapp
 from gadash.auth import change_manager_password, change_worker_password, verify_manager, verify_worker
 from gadash.bot import start_telegram_bot
 from gadash.models import COLUMNS, VALID_TASKS, WorkEntry
@@ -655,6 +656,31 @@ def whatsapp_verify():
     return challenge
 
 
+_whatsapp_jobs = background.OrderedByKey()
+
+
+def _process_whatsapp_message(msg: dict) -> None:
+    """Answer one incoming message. Runs outside the request, so it opens its
+    own app context and has to report its own failures to the worker."""
+    with app.app_context():
+        try:
+            audio_bytes = None
+            if msg["audio_id"]:
+                if whatsapp.expects_report(msg["phone"]):
+                    whatsapp.send_text_message(msg["phone"], whatsapp.TRANSCRIBING_MESSAGE)
+                try:
+                    audio_bytes = whatsapp.download_media(msg["audio_id"])
+                except Exception as e:
+                    _logger.warning("[WhatsApp] media download failed: %s", e)
+                    whatsapp.send_text_message(msg["phone"], "❌ לא הצלחתי להוריד את ההקלטה. נסה שוב.")
+                    return
+            reply = whatsapp.handle_message(msg["phone"], msg["text"], audio_bytes, msg.get("button_id"))
+        except Exception:
+            _logger.exception("[WhatsApp] failed to handle message %s", msg["id"])
+            reply = "❌ משהו השתבש. נסה שוב."
+        whatsapp.send_text_message(msg["phone"], reply)
+
+
 @app.route("/webhook/whatsapp", methods=["POST"])
 def whatsapp_webhook():
     if not whatsapp.verify_signature(request.get_data(), request.headers.get("X-Hub-Signature-256")):
@@ -666,16 +692,12 @@ def whatsapp_webhook():
         if whatsapp.is_duplicate_message(msg["id"]):
             _logger.info("[WhatsApp] duplicate webhook delivery for message %s — skipping", msg["id"])
             continue
-        audio_bytes = None
-        if msg["audio_id"]:
-            try:
-                audio_bytes = whatsapp.download_media(msg["audio_id"])
-            except Exception as e:
-                _logger.warning("[WhatsApp] media download failed: %s", e)
-                whatsapp.send_text_message(msg["phone"], "❌ לא הצלחתי להוריד את ההקלטה. נסה שוב.")
-                continue
-        reply = whatsapp.handle_message(msg["phone"], msg["text"], audio_bytes, msg.get("button_id"))
-        whatsapp.send_text_message(msg["phone"], reply)
+        # Meta resends a message it isn't answered about quickly, and reading a
+        # voice note can take most of a minute: acknowledge now, work after.
+        if app.config.get("WHATSAPP_INLINE"):
+            _process_whatsapp_message(msg)
+        else:
+            _whatsapp_jobs.submit(msg["phone"], functools.partial(_process_whatsapp_message, msg))
     return "ok"
 
 

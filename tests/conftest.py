@@ -80,6 +80,12 @@ class _TenantState(dict):
 
 
 @pytest.fixture(autouse=True)
+def whatsapp_inline(monkeypatch):
+    """Handle webhook messages within the request, so tests see the result."""
+    monkeypatch.setitem(app_module.app.config, "WHATSAPP_INLINE", True)
+
+
+@pytest.fixture(autouse=True)
 def mock_gsheet():
     """Named to match the pre-Postgres fixture — see module docstring."""
     with app_module.app.app_context():
