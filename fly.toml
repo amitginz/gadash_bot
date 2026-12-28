@@ -1,7 +1,16 @@
 app = "gadash-bot"
 primary_region = "ams"
 
+# Fly's default is SIGINT and 5 seconds, which gunicorn treats as "quit now".
+# A voice note can take most of a minute to read.
+kill_signal = "SIGTERM"
+kill_timeout = "100s"
+
 [build]
+
+[deploy]
+  # BOT_TOKEN is emptied so the migration doesn't start a second Telegram bot.
+  release_command = "env BOT_TOKEN= flask --app app db upgrade"
 
 [env]
   PORT = "8080"
@@ -14,6 +23,6 @@ primary_region = "ams"
   min_machines_running = 1
 
 [[vm]]
-  memory = "256mb"
+  memory = "512mb"
   cpu_kind = "shared"
   cpus = 1

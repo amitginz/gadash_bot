@@ -1,5 +1,7 @@
 .git
 venv
+.venv
+audit.log
 __pycache__
 *.pyc
 *.pyo

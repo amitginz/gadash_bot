@@ -70,6 +70,9 @@ if app.secret_key == "gadash-dev-secret-key":
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
     "DATABASE_URL", "postgresql:///gadash_dev"
 ).replace("postgres://", "postgresql://", 1)  # Heroku/Fly-style URLs use the old scheme name
+# A serverless database (and any idle one) drops connections; test each pooled
+# connection before use so the first request after a quiet spell doesn't fail.
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True}
 db.init_app(app)
 migrate = Migrate(app, db)
 

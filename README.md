@@ -149,9 +149,10 @@ Pitfalls we hit:
 
 The `Dockerfile` and `fly.toml` are set up for Fly.io. Things worth knowing:
 
-- gunicorn runs with `--workers 1` because the Telegram bot runs as a thread inside the process. WhatsApp state is already in Postgres, so it is not a constraint.
+- Run exactly one machine, with gunicorn `--workers 1`: the Telegram bot is a thread inside the process, and WhatsApp messages are queued in memory.
 - `auto_stop_machines = false`: Fly's idle detection only watches inbound HTTP, and it stopped the machine in the middle of a Gemini call.
-- On every deploy: run `flask db upgrade`, and set secrets for all the variables above.
+- Migrations run on every deploy (`release_command`). Set secrets for all the variables above.
+- A stop waits for voice notes still being processed (`SIGTERM` and the timeouts in `fly.toml` and `Dockerfile`).
 - Importing data from the earlier version: `python scripts/migrate_sheets_to_db.py --name … --username … --password … --slug …` (requires `GOOGLE_CREDS`)
 
 ## Code layout
