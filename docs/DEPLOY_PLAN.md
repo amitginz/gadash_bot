@@ -1,8 +1,8 @@
 # תוכנית פריסה ל-Fly.io
 
-נכתב ב-27/12/2026. שום דבר מזה עוד לא בוצע. המחירים נקראו מדפי הספקים באותו יום, וכדאי לבדוק אותם שוב לפני הפעלה.
+נכתב ב-27/12/2026, **ובוצע ב-28/12/2026** (מסד Neon, בלי העברת נתונים). נשאר כתיעוד ולחזרה אחורה. המחירים נקראו מדפי הספקים באותו יום, וכדאי לבדוק אותם שוב לפני הפעלה.
 
-## המצב היום
+## המצב לפני הפריסה
 
 | | ב-Fly עכשיו | מה הגרסה ב-`main` צריכה |
 |---|---|---|
@@ -45,7 +45,7 @@
 
 ## שלב 2: חשבונות וסודות (אתה)
 
-1. לפתוח פרוייקט ב-Neon באזור אירופה (לוודא שהאזור מוצע), ולהעתיק את כתובת החיבור.
+1. לפתוח פרוייקט ב-Neon באזור Frankfurt ‏(`aws-eu-central-1`), ולהעתיק את כתובת החיבור **הישירה** (לכבות את Connection pooling; זו ההמלצה של Neon למיגרציות).
 2. ב-Meta: ליצור **טוקן קבוע** (System User). טוקן זמני מלוח הבדיקה פג.
 3. להגדיר את הסודות בעצמך, בלי להדביק אותם בצ'אט:
 
@@ -53,14 +53,32 @@
 fly secrets set -a gadash-bot DATABASE_URL=... WHATSAPP_ACCESS_TOKEN=... WHATSAPP_APP_SECRET=... WHATSAPP_PHONE_NUMBER_ID=... WHATSAPP_VERIFY_TOKEN=... WEB_APP_URL=https://gadash-bot.fly.dev --stage
 ```
 
-## שלב 3: מעבר
+## שלב 3: פריסה (מתחילים ריק, בלי העברת נתונים)
 
-1. לשמור את מזהה התמונה הנוכחית, לצורך חזרה: `fly releases --image -a gadash-bot`.
-2. לגבות את הגיליון (קובץ ← יצירת עותק).
-3. לעצור את הגרסה הישנה, כדי שלא ייכתבו נתונים תוך כדי ההעברה: `fly scale count 0 -a gadash-bot`.
-4. מהמחשב, מול המסד החדש: `flask db upgrade` (לפני הפריסה הראשונה), ואז `scripts/migrate_sheets_to_db.py` (את סיסמת המנהל אתה מקליד).
-5. `fly deploy`, ואז `fly scale count 1 -a gadash-bot`. חשוב שתהיה מכונה אחת: תור ההודעות בזיכרון, ושני בוטים של טלגרם מתנגשים.
-6. ב-Meta: לשנות את ה-webhook ל-`https://gadash-bot.fly.dev/webhook/whatsapp`. מאותו רגע הבדיקה המקומית דרך ngrok לא תקבל הודעות.
+מתוך תיקיית הפרוייקט:
+
+```bash
+fly scale count 1 -a gadash-bot
+```
+
+```bash
+fly deploy -a gadash-bot
+```
+
+יצירת החברה והמנהל, בתוך השרת:
+
+```bash
+fly ssh console -a gadash-bot -C bash
+```
+
+```bash
+cd /app
+read -rsp "Password: " P; echo
+BOT_TOKEN= flask --app app create-tenant "שם החברה" <שם-משתמש> "$P" --slug <קוד-חברה-באנגלית>
+exit
+```
+
+ב-Meta: ‏WhatsApp ← Configuration, לשנות את ה-Callback URL ל-`https://gadash-bot.fly.dev/webhook/whatsapp`, עם אותו Verify token שב-`.env`. מאותו רגע הבדיקה המקומית דרך ngrok לא תקבל הודעות.
 
 ## שלב 4: בדיקה
 
@@ -71,7 +89,11 @@ fly secrets set -a gadash-bot DATABASE_URL=... WHATSAPP_ACCESS_TOKEN=... WHATSAP
 
 ## חזרה אחורה
 
-`fly deploy --image <המזהה משלב 3.1> -a gadash-bot`. הגיליון לא משתנה בהעברה. **דיווחים שנכנסו אחרי המעבר לא יהיו בו.**
+```bash
+fly deploy --image registry.fly.io/gadash-bot:deployment-01M1YBK294ZP2RDF4W1VW0J4SQ -a gadash-bot
+```
+
+זו הגרסה שרצה לפני המעבר (v52). היא קוראת מהגיליון, ולכן **דיווחים שנכנסו אחרי המעבר לא יופיעו בה.**
 
 ## לפני עובדים אמיתיים
 
@@ -79,8 +101,8 @@ fly secrets set -a gadash-bot DATABASE_URL=... WHATSAPP_ACCESS_TOKEN=... WHATSAP
 
 ## להחלטתך
 
-1. **מסד:** Neon (0$) או Fly (4$)?
-2. **נתונים:** האם יש בגיליון נתונים אמיתיים? אם לא, מדלגים על ההעברה ומתחילים ריק.
+1. **מסד:** הוחלט על Neon החינמי.
+2. **נתונים:** אין בגיליון נתונים אמיתיים, מתחילים ריק.
 
 ## מקורות
 

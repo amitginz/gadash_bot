@@ -9,9 +9,9 @@ A **multi-tenant** system for agricultural contractors to manage field work (Heb
 
 ## Status
 
-A working prototype, tested end to end against a real Meta WhatsApp test number: worker registration, reporting by text and by voice, corrections, and saving. It ran on a local machine behind an ngrok tunnel. **There are no real users yet, and this code is not deployed.**
+A working prototype, live at [gadash-bot.fly.dev](https://gadash-bot.fly.dev/) since December 2026: one Fly.io machine with a Neon Postgres database. On the live server, WhatsApp registration and a typed report have been checked end to end; voice notes, corrections and the other flows were tested against the same Meta test number on a local machine. **There are no real users yet**, and a Meta test number can message only five recipients.
 
-The live site, [gadash-bot.fly.dev](https://gadash-bot.fly.dev/), runs the earlier version of the project (tag `v1-sheets`): Google Sheets backend, single tenant, no WhatsApp.
+The earlier version (Google Sheets, single tenant, no WhatsApp) is kept at tag `v1-sheets`.
 
 ---
 
