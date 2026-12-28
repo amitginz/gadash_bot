@@ -110,6 +110,15 @@ _LOGIN_MAX    = 5
 _LOGIN_WINDOW = 60
 
 
+def _client_ip() -> str:
+    """The visitor's address. On Fly every request arrives from Fly's proxy, so
+    remote_addr would put all visitors under one limit; the proxy sets
+    Fly-Client-IP itself. Elsewhere the header is whatever the client typed."""
+    if os.environ.get("FLY_APP_NAME"):
+        return request.headers.get("Fly-Client-IP") or request.remote_addr
+    return request.remote_addr
+
+
 def _check_rate_limit(ip: str) -> bool:
     now = time.time()
     attempts = [t for t in _login_attempts.get(ip, []) if now - t < _LOGIN_WINDOW]
@@ -152,7 +161,7 @@ def login():
         return redirect(url_for("index"))
     if session.get("worker_logged_in"):
         return redirect(url_for("worker_index"))
-    ip = request.remote_addr
+    ip = _client_ip()
     if request.method == "POST":
         if _check_rate_limit(ip):
             flash("יותר מדי ניסיונות — המתן דקה ❌", "danger")
