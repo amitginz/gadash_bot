@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from collections import defaultdict
 from datetime import date, datetime
 
 import pandas as pd
@@ -46,6 +47,7 @@ MENU_KEYBOARD   = [
 
 _telegram_app  = None
 _telegram_loop = None
+_user_locks    = defaultdict(asyncio.Lock)  # only touched on the bot's loop
 
 
 def _menu_markup():
@@ -531,6 +533,23 @@ async def confirm_undo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("ביטול.", reply_markup=ReplyKeyboardRemove())
     return ConversationHandler.END
+
+
+async def process_webhook_update(flask_app, update):
+    """Handle one update delivered to the webhook.
+
+    The task inherits the web request's context, which is torn down as soon as
+    the webhook is answered, so a database session opened under it is never
+    removed and its connection never returns to the pool. Each update therefore
+    gets an app context of its own.
+
+    One person's updates run one at a time: a second message handled while the
+    first is still replying would be read against the old conversation step.
+    """
+    user = update.effective_user
+    async with _user_locks[user.id if user else None]:
+        with flask_app.app_context():
+            await _telegram_app.process_update(update)
 
 
 def start_telegram_bot(flask_app):

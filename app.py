@@ -648,7 +648,7 @@ def telegram_webhook(token):
         from telegram import Update as TGUpdate
         update = TGUpdate.de_json(data, _bot_module._telegram_app.bot)
         asyncio.run_coroutine_threadsafe(
-            _bot_module._telegram_app.process_update(update),
+            _bot_module.process_webhook_update(app, update),
             _bot_module._telegram_loop,
         )
     return "ok"
